@@ -330,7 +330,7 @@ function SettingsPage() {
 
 /* ================= 캠퍼스 (교내 지도) ================= */
 
-const campusBuildings = ['본관', '공학관', '백호체육관', '연서관', '창조관', '정문관', '도서관', '유아교육관', '정보관', '동문', '서문']
+const campusBuildings = ['본관', '교수회관', '백호체육관', '연서관', '창조관', '청문관', '공학관', '도서관', '정보관', '유아교육관', '동문', '서문']
 
 function CampusPage() {
   return (
@@ -340,10 +340,11 @@ function CampusPage() {
         교내 건물 위치를 한눈에 볼 수 있는 배치도입니다. 지도에 표시된 건물 이름을 보고 찾아가실 수 있습니다.
       </p>
       <section className="mt-6 rounded-[14px] border border-ink/10 bg-bg p-4">
+        {/* 전체가 잘리지 않도록 너비에 맞춰 세로 비율을 그대로 유지 */}
         <img
-          src={`${import.meta.env.BASE_URL}images/campus-map.png`}
-          alt="캠퍼스 건물 배치도: 본관, 공학관, 백호체육관, 연서관, 창조관, 정문관, 도서관, 유아교육관, 정보관, 동문, 서문"
-          className="w-full rounded-lg"
+          src={`${import.meta.env.BASE_URL}images/campus-map.webp`}
+          alt={`캠퍼스 건물 배치도: ${campusBuildings.join(', ')}`}
+          className="mx-auto block h-auto w-full max-w-5xl rounded-lg"
         />
       </section>
       <section className="mt-6 max-w-2xl">
