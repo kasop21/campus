@@ -640,6 +640,150 @@ function EventForm({ target, onSave, onCancel }: { target: EditTarget; onSave: (
   )
 }
 
+/* ================= 홈 (오늘 흐름) ================= */
+
+const readJSON = <T,>(key: string, fallback: T): T => {
+  try { return JSON.parse(localStorage.getItem(key) ?? 'null') ?? fallback } catch { return fallback }
+}
+const card = 'rounded-[14px] border border-ink/10 bg-bg p-5'
+
+function HomePage() {
+  const { user } = useAuth()
+  const now = new Date()
+  const [timetable] = useState<TimetableSel>(() => readJSON<TimetableSel>('cf.timetable', { dept: '', grade: '1', semester: '1' }))
+  const [events] = useState<CalEvent[]>(() => readJSON<CalEvent[]>(CAL_KEY, []))
+
+  const todayKey = dateKey(now.getFullYear(), now.getMonth(), now.getDate())
+  const ahead = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 7)
+  const aheadKey = dateKey(ahead.getFullYear(), ahead.getMonth(), ahead.getDate())
+  const weekday = now.getDay() // 0=일 … 6=토, 수업 요일은 1=월 … 5=금
+  const fixedHoliday = FIXED_HOLIDAYS[todayKey.slice(5)]
+
+  const courses = timetable.dept ? COURSES[`${timetable.dept}|${timetable.grade}|${timetable.semester}`] ?? [] : []
+  const todayCourses = courses.filter((c) => c.day === weekday).sort((a, b) => a.start - b.start)
+  const todayEvents = events.filter((e) => e.date === todayKey)
+  const isHoliday = Boolean(fixedHoliday) || todayEvents.some((e) => e.type === 'holiday')
+  const upcoming = events
+    .filter((e) => e.date > todayKey && e.date <= aheadKey)
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .slice(0, 5)
+
+  // 타임라인: 수업 사이의 빈 시간은 공강으로 채운다
+  const segs: { start: number; end: number; course?: Course }[] = []
+  let cursor = HOUR_START
+  for (const c of todayCourses) {
+    const s = Math.max(c.start, HOUR_START)
+    const e = Math.min(c.end, HOUR_END)
+    if (e <= s) continue
+    if (s > cursor) segs.push({ start: cursor, end: s })
+    segs.push({ start: s, end: e, course: c })
+    cursor = Math.max(cursor, e)
+  }
+  if (cursor < HOUR_END) segs.push({ start: cursor, end: HOUR_END })
+  const total = HOUR_END - HOUR_START
+
+  const name = user?.displayName || '학생'
+  const quick = [
+    { to: '/timetable', label: '시간표', desc: '이번 학기 수업' },
+    { to: '/calendar', label: '캘린더', desc: '휴일·시험·보강' },
+    { to: '/campus', label: '캠퍼스', desc: '건물 배치도' },
+    { to: '/settings', label: '설정', desc: '비밀번호 변경' },
+  ]
+
+  return (
+    <>
+      <h1 className="text-2xl font-bold">안녕하세요, {name}님</h1>
+      <p className="mt-1 text-sm opacity-70">오늘의 수업과 일정을 한눈에 확인하세요.</p>
+
+      {isHoliday && (
+        <p className="mt-4 rounded-[14px] bg-danger/10 p-3 text-sm font-semibold text-danger">
+          오늘은 {fixedHoliday ?? todayEvents.find((e) => e.type === 'holiday')?.title ?? '휴일'}입니다.
+        </p>
+      )}
+
+      <section className={`mt-5 ${card}`}>
+        <div className="flex items-baseline justify-between">
+          <h2 className="font-bold">오늘 흐름</h2>
+          <span className="text-xs opacity-60">{now.getMonth() + 1}월 {now.getDate()}일 · 9시~18시</span>
+        </div>
+        {!timetable.dept ? (
+          <p className="mt-4 text-sm opacity-70">
+            <Link to="/timetable" className="font-medium text-brand hover:underline">시간표</Link>에서 학과를 고르면 오늘 수업과 공강이 여기에 보입니다.
+          </p>
+        ) : courses.length === 0 ? (
+          <p className="mt-4 text-sm opacity-70">등록된 과목이 없습니다. 과목이 추가되면 여기에 보입니다.</p>
+        ) : (
+          <>
+            <div className="mt-4 flex h-14 overflow-hidden rounded-xl bg-surface text-xs">
+              {segs.map((s, i) => (
+                <div key={i} title={s.course ? s.course.name : '공강'}
+                  style={{ width: `${((s.end - s.start) / total) * 100}%` }}
+                  className={`flex min-w-0 flex-col justify-center overflow-hidden px-2 ${s.course ? 'bg-brand text-white' : 'text-ink/50'}`}>
+                  {s.course ? (
+                    <>
+                      <b className="truncate">{s.course.name}</b>
+                      <span className="truncate opacity-80">{s.start}–{s.end}시{s.course.room ? ` · ${s.course.room}` : ''}</span>
+                    </>
+                  ) : (
+                    (s.end - s.start) >= 1 && <span className="truncate">공강</span>
+                  )}
+                </div>
+              ))}
+            </div>
+            <div className="mt-1 flex justify-between text-[11px] tabular-nums opacity-50">
+              {[9, 12, 15, 18].map((h) => <span key={h}>{h}시</span>)}
+            </div>
+          </>
+        )}
+      </section>
+
+      <div className="mt-5 grid gap-5 md:grid-cols-2">
+        <section className={card}>
+          <h2 className="font-bold">오늘의 일정</h2>
+          {todayEvents.length === 0 ? (
+            <p className="mt-3 text-sm opacity-70">오늘 등록된 일정이 없습니다.</p>
+          ) : (
+            <ul className="mt-3 divide-y divide-ink/10 text-sm">
+              {todayEvents.map((e) => (
+                <li key={e.id} className="flex items-center gap-2 py-2">
+                  <span className={`rounded px-1.5 py-0.5 text-xs ${EVENT_TYPES[e.type].cls}`}>{EVENT_TYPES[e.type].label}</span>
+                  <span className="truncate">{e.title}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+
+        <section className={card}>
+          <h2 className="font-bold">7일 이내 일정</h2>
+          {upcoming.length === 0 ? (
+            <p className="mt-3 text-sm opacity-70">다가오는 일정이 없습니다.</p>
+          ) : (
+            <ul className="mt-3 divide-y divide-ink/10 text-sm">
+              {upcoming.map((e) => (
+                <li key={e.id} className="flex items-center gap-3 py-2">
+                  <span className="w-12 shrink-0 tabular-nums opacity-60">{e.date.slice(5).replace('-', '/')}</span>
+                  <span className={`rounded px-1.5 py-0.5 text-xs ${EVENT_TYPES[e.type].cls}`}>{EVENT_TYPES[e.type].label}</span>
+                  <span className="truncate">{e.title}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      </div>
+
+      <section className="mt-5 grid grid-cols-2 gap-3 md:grid-cols-4">
+        {quick.map((q) => (
+          <Link key={q.to} to={q.to} className="rounded-[14px] border border-ink/10 bg-surface p-4 transition hover:border-brand">
+            <b className="block">{q.label}</b>
+            <span className="mt-1 block text-xs opacity-70">{q.desc}</span>
+          </Link>
+        ))}
+      </section>
+    </>
+  )
+}
+
 /* ================= 앱 ================= */
 
 function Shell() {
@@ -678,7 +822,7 @@ function App() {
       <Route element={<RequireAuth />}>
         <Route element={<Shell />}>
           {menus.map(([path, name, stage]) => (
-            <Route key={path} path={path} element={path === '/settings' ? <SettingsPage /> : path === '/campus' ? <CampusPage /> : path === '/timetable' ? <TimetablePage /> : path === '/calendar' ? <CalendarPage /> : <><h1 className="text-2xl font-bold">{name}</h1><p className="mt-2">{stage}단계에서 구현합니다.</p></>} />
+            <Route key={path} path={path} element={path === '/' ? <HomePage /> : path === '/settings' ? <SettingsPage /> : path === '/campus' ? <CampusPage /> : path === '/timetable' ? <TimetablePage /> : path === '/calendar' ? <CalendarPage /> : <><h1 className="text-2xl font-bold">{name}</h1><p className="mt-2">{stage}단계에서 구현합니다.</p></>} />
           ))}
           <Route path="*" element={<p>페이지를 찾을 수 없습니다. 메뉴에서 다시 선택해 주세요.</p>} />
         </Route>
