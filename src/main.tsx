@@ -784,6 +784,85 @@ function HomePage() {
   )
 }
 
+/* ================= 알림 (D-day) ================= */
+
+const NOTIF_READ_KEY = 'cf.notif.read'
+/** 기준일로부터 며칠 남았는지 (0 = 오늘) */
+const daysUntil = (key: string, base: Date) => {
+  const [y, m, d] = key.split('-').map(Number)
+  return Math.round((Date.UTC(y, m - 1, d) - Date.UTC(base.getFullYear(), base.getMonth(), base.getDate())) / 864e5)
+}
+
+function NotificationsPage() {
+  const now = new Date()
+  const [events] = useState<CalEvent[]>(() => readJSON<CalEvent[]>(CAL_KEY, []))
+  const [readIds, setReadIds] = useState<string[]>(() => readJSON<string[]>(NOTIF_READ_KEY, []))
+  useEffect(() => { localStorage.setItem(NOTIF_READ_KEY, JSON.stringify(readIds)) }, [readIds])
+
+  // 이번 달 안에서 오늘 이후(오늘 포함)의 시험·보강·일정
+  const monthPrefix = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-`
+  const items = events
+    .filter((e) => e.type !== 'holiday' && e.date.startsWith(monthPrefix))
+    .map((e) => ({ e, left: daysUntil(e.date, now) }))
+    .filter((x) => x.left >= 0)
+    .sort((a, b) => a.left - b.left)
+
+  const isRead = (id: string) => readIds.includes(id)
+  const unread = items.filter((x) => !isRead(x.e.id)).length
+  const markRead = (id: string) => setReadIds((ids) => (ids.includes(id) ? ids : [...ids, id]))
+  const markAll = () => setReadIds((ids) => Array.from(new Set([...ids, ...items.map((x) => x.e.id)])))
+
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="flex items-center gap-2 text-2xl font-bold">
+          알림
+          {unread > 0 && (
+            <span className="rounded-full bg-danger px-2 py-0.5 text-sm font-semibold tabular-nums text-white">{unread}</span>
+          )}
+        </h1>
+        <button type="button" onClick={markAll} disabled={unread === 0}
+          className="rounded-lg border border-ink/15 px-3 py-1.5 text-sm hover:border-brand disabled:opacity-40">
+          모두 읽음
+        </button>
+      </div>
+      <p className="mt-1 text-sm opacity-70">이번 달 시험·보강·일정까지 남은 날짜를 알려 드립니다.</p>
+
+      {items.length === 0 ? (
+        <p className="mt-6 rounded-[14px] border border-ink/10 bg-bg p-5 text-sm opacity-80">
+          이번 달에 남은 일정이 없습니다. <Link to="/calendar" className="font-medium text-brand hover:underline">캘린더</Link>에서 시험이나 보강을 추가하면 여기에 알려 드려요.
+        </p>
+      ) : (
+        <ul className="mt-5 max-w-2xl space-y-2">
+          {items.map(({ e, left }) => {
+            const read = isRead(e.id)
+            return (
+              <li key={e.id}
+                className={`flex items-center gap-3 rounded-[14px] border p-4 ${read ? 'border-ink/10 bg-bg opacity-70' : 'border-brand/30 bg-surface'}`}>
+                <span className={`flex h-12 w-16 shrink-0 flex-col items-center justify-center rounded-xl text-sm font-bold tabular-nums
+                  ${left <= 3 ? 'bg-danger text-white' : 'bg-brand/15 text-brand'}`}>
+                  {left === 0 ? 'D-DAY' : `D-${left}`}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="flex items-center gap-2">
+                    {!read && <span aria-label="읽지 않음" className="h-2 w-2 shrink-0 rounded-full bg-danger" />}
+                    <span className={`rounded px-1.5 py-0.5 text-xs ${EVENT_TYPES[e.type].cls}`}>{EVENT_TYPES[e.type].label}</span>
+                    <b className="truncate">{e.title}</b>
+                  </p>
+                  <p className="mt-0.5 text-xs opacity-60 tabular-nums">{e.date}{e.memo ? ` · ${e.memo}` : ''}</p>
+                </div>
+                {!read && (
+                  <button type="button" onClick={() => markRead(e.id)} className="shrink-0 text-sm text-brand hover:underline">읽음</button>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </>
+  )
+}
+
 /* ================= 앱 ================= */
 
 function Shell() {
@@ -822,7 +901,7 @@ function App() {
       <Route element={<RequireAuth />}>
         <Route element={<Shell />}>
           {menus.map(([path, name, stage]) => (
-            <Route key={path} path={path} element={path === '/' ? <HomePage /> : path === '/settings' ? <SettingsPage /> : path === '/campus' ? <CampusPage /> : path === '/timetable' ? <TimetablePage /> : path === '/calendar' ? <CalendarPage /> : <><h1 className="text-2xl font-bold">{name}</h1><p className="mt-2">{stage}단계에서 구현합니다.</p></>} />
+            <Route key={path} path={path} element={path === '/' ? <HomePage /> : path === '/settings' ? <SettingsPage /> : path === '/campus' ? <CampusPage /> : path === '/timetable' ? <TimetablePage /> : path === '/calendar' ? <CalendarPage /> : path === '/notifications' ? <NotificationsPage /> : <><h1 className="text-2xl font-bold">{name}</h1><p className="mt-2">{stage}단계에서 구현합니다.</p></>} />
           ))}
           <Route path="*" element={<p>페이지를 찾을 수 없습니다. 메뉴에서 다시 선택해 주세요.</p>} />
         </Route>
