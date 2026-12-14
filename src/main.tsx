@@ -328,6 +328,36 @@ function SettingsPage() {
   )
 }
 
+/* ================= 캠퍼스 (교내 지도) ================= */
+
+const campusBuildings = ['본관', '공학관', '백호체육관', '연서관', '창조관', '정문관', '도서관', '유아교육관', '정보관', '동문', '서문']
+
+function CampusPage() {
+  return (
+    <>
+      <h1 className="text-2xl font-bold">캠퍼스</h1>
+      <p className="mt-2 max-w-2xl text-sm opacity-80">
+        교내 건물 위치를 한눈에 볼 수 있는 배치도입니다. 지도에 표시된 건물 이름을 보고 찾아가실 수 있습니다.
+      </p>
+      <section className="mt-6 rounded-[14px] border border-ink/10 bg-bg p-4">
+        <img
+          src={`${import.meta.env.BASE_URL}images/campus-map.png`}
+          alt="캠퍼스 건물 배치도: 본관, 공학관, 백호체육관, 연서관, 창조관, 정문관, 도서관, 유아교육관, 정보관, 동문, 서문"
+          className="w-full rounded-lg"
+        />
+      </section>
+      <section className="mt-6 max-w-2xl">
+        <h2 className="font-semibold">주요 건물</h2>
+        <ul className="mt-3 flex flex-wrap gap-2 text-sm">
+          {campusBuildings.map((b) => (
+            <li key={b} className="rounded-full bg-surface px-3 py-1">{b}</li>
+          ))}
+        </ul>
+      </section>
+    </>
+  )
+}
+
 /* ================= 앱 ================= */
 
 function Shell() {
@@ -366,7 +396,7 @@ function App() {
       <Route element={<RequireAuth />}>
         <Route element={<Shell />}>
           {menus.map(([path, name, stage]) => (
-            <Route key={path} path={path} element={path === '/settings' ? <SettingsPage /> : <><h1 className="text-2xl font-bold">{name}</h1><p className="mt-2">{stage}단계에서 구현합니다.</p></>} />
+            <Route key={path} path={path} element={path === '/settings' ? <SettingsPage /> : path === '/campus' ? <CampusPage /> : <><h1 className="text-2xl font-bold">{name}</h1><p className="mt-2">{stage}단계에서 구현합니다.</p></>} />
           ))}
           <Route path="*" element={<p>페이지를 찾을 수 없습니다. 메뉴에서 다시 선택해 주세요.</p>} />
         </Route>
