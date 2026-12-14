@@ -491,7 +491,10 @@ function CalendarPage() {
   const [events, setEvents] = useState<CalEvent[]>(() => {
     try { return JSON.parse(localStorage.getItem(CAL_KEY) ?? '[]') } catch { return [] }
   })
-  useEffect(() => { localStorage.setItem(CAL_KEY, JSON.stringify(events)) }, [events])
+  useEffect(() => {
+    localStorage.setItem(CAL_KEY, JSON.stringify(events))
+    window.dispatchEvent(new Event('cf:notif'))
+  }, [events])
   const [picked, setPicked] = useState<string | null>(null)
   const [editing, setEditing] = useState<EditTarget | null>(null)
 
@@ -793,19 +796,31 @@ const daysUntil = (key: string, base: Date) => {
   return Math.round((Date.UTC(y, m - 1, d) - Date.UTC(base.getFullYear(), base.getMonth(), base.getDate())) / 864e5)
 }
 
-function NotificationsPage() {
-  const now = new Date()
-  const [events] = useState<CalEvent[]>(() => readJSON<CalEvent[]>(CAL_KEY, []))
-  const [readIds, setReadIds] = useState<string[]>(() => readJSON<string[]>(NOTIF_READ_KEY, []))
-  useEffect(() => { localStorage.setItem(NOTIF_READ_KEY, JSON.stringify(readIds)) }, [readIds])
-
-  // 이번 달 안에서 오늘 이후(오늘 포함)의 시험·보강·일정
+/** 이번 달 오늘 이후의 시험·보강·일정 (휴일 제외), 남은 날짜 순 */
+const upcomingNotifs = (events: CalEvent[], now: Date) => {
   const monthPrefix = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-`
-  const items = events
+  return events
     .filter((e) => e.type !== 'holiday' && e.date.startsWith(monthPrefix))
     .map((e) => ({ e, left: daysUntil(e.date, now) }))
     .filter((x) => x.left >= 0)
     .sort((a, b) => a.left - b.left)
+}
+/** 읽지 않은 알림 개수. 바뀔 때마다 'cf:notif' 이벤트로 사이드바에 알린다 */
+const unreadNotifCount = () => {
+  const read = readJSON<string[]>(NOTIF_READ_KEY, [])
+  return upcomingNotifs(readJSON<CalEvent[]>(CAL_KEY, []), new Date()).filter((x) => !read.includes(x.e.id)).length
+}
+
+function NotificationsPage() {
+  const now = new Date()
+  const [events] = useState<CalEvent[]>(() => readJSON<CalEvent[]>(CAL_KEY, []))
+  const [readIds, setReadIds] = useState<string[]>(() => readJSON<string[]>(NOTIF_READ_KEY, []))
+  useEffect(() => {
+    localStorage.setItem(NOTIF_READ_KEY, JSON.stringify(readIds))
+    window.dispatchEvent(new Event('cf:notif'))
+  }, [readIds])
+
+  const items = upcomingNotifs(events, now)
 
   const isRead = (id: string) => readIds.includes(id)
   const unread = items.filter((x) => !isRead(x.e.id)).length
@@ -867,13 +882,27 @@ function NotificationsPage() {
 
 function Shell() {
   const { user } = useAuth()
+  const { pathname } = useLocation()
+  const [unread, setUnread] = useState(unreadNotifCount)
+  useEffect(() => {
+    const sync = () => setUnread(unreadNotifCount())
+    sync()
+    window.addEventListener('cf:notif', sync)
+    window.addEventListener('storage', sync)
+    return () => { window.removeEventListener('cf:notif', sync); window.removeEventListener('storage', sync) }
+  }, [pathname])
   return (
     <div className="min-h-screen md:flex">
       <nav className="flex gap-1 overflow-x-auto bg-surface p-3 md:w-52 md:flex-col">
         <strong className="hidden px-3 py-2 md:block">CAMPUS FLOW</strong>
         {menus.map(([path, name]) => (
           <NavLink key={path} to={path} end={path === '/'}
-            className={({ isActive }) => `whitespace-nowrap rounded-lg px-3 py-2 ${isActive ? 'bg-bg font-semibold text-brand' : ''}`}>{name}</NavLink>
+            className={({ isActive }) => `flex items-center whitespace-nowrap rounded-lg px-3 py-2 ${isActive ? 'bg-bg font-semibold text-brand' : ''}`}>
+            {name}
+            {path === '/notifications' && unread > 0 && (
+              <span className="ml-1.5 inline-flex min-w-5 justify-center rounded-full bg-danger px-1.5 text-xs font-semibold tabular-nums text-white">{unread}</span>
+            )}
+          </NavLink>
         ))}
         <div className="flex items-center gap-2 md:mt-auto md:flex-col md:items-stretch md:border-t md:border-ink/10 md:pt-3">
           <span className="hidden truncate px-3 text-sm md:block" title={user?.email}>{user?.displayName || user?.email}</span>
