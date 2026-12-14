@@ -461,6 +461,185 @@ function TimetablePage() {
   )
 }
 
+/* ================= 캘린더 (학사 일정) ================= */
+
+type EventType = 'holiday' | 'makeup' | 'exam' | 'etc'
+type CalEvent = { id: string; date: string; type: EventType; title: string; memo?: string }
+type EditTarget = { event?: CalEvent; date: string }
+
+const EVENT_TYPES: Record<EventType, { label: string; cls: string }> = {
+  holiday: { label: '휴일', cls: 'bg-danger/15 text-danger' },
+  makeup: { label: '보강', cls: 'bg-ok/15 text-ok' },
+  exam: { label: '시험', cls: 'bg-brand/15 text-brand' },
+  etc: { label: '일정', cls: 'bg-surface text-ink' },
+}
+/** 날짜가 고정된 법정 공휴일 (음력 명절·대체공휴일은 직접 휴일로 추가) */
+const FIXED_HOLIDAYS: Record<string, string> = {
+  '01-01': '신정', '03-01': '삼일절', '05-05': '어린이날', '06-06': '현충일',
+  '08-15': '광복절', '10-03': '개천절', '10-09': '한글날', '12-25': '성탄절',
+}
+const CAL_KEY = 'cf.calendar'
+const WEEK = ['일', '월', '화', '수', '목', '금', '토']
+const pad = (n: number) => String(n).padStart(2, '0')
+/** m은 0부터 시작하는 월 */
+const dateKey = (y: number, m: number, d: number) => `${y}-${pad(m + 1)}-${pad(d)}`
+const inputCls = 'w-full rounded-lg border border-ink/15 bg-bg px-3 py-2 text-sm outline-none focus:border-brand'
+
+function CalendarPage() {
+  const now = new Date()
+  const [cursor, setCursor] = useState({ y: now.getFullYear(), m: now.getMonth() })
+  const [events, setEvents] = useState<CalEvent[]>(() => {
+    try { return JSON.parse(localStorage.getItem(CAL_KEY) ?? '[]') } catch { return [] }
+  })
+  useEffect(() => { localStorage.setItem(CAL_KEY, JSON.stringify(events)) }, [events])
+  const [picked, setPicked] = useState<string | null>(null)
+  const [editing, setEditing] = useState<EditTarget | null>(null)
+
+  const move = (delta: number) => setCursor((c) => {
+    const d = new Date(c.y, c.m + delta, 1)
+    return { y: d.getFullYear(), m: d.getMonth() }
+  })
+
+  const cells: (number | null)[] = []
+  for (let i = 0; i < new Date(cursor.y, cursor.m, 1).getDay(); i++) cells.push(null)
+  const last = new Date(cursor.y, cursor.m + 1, 0).getDate()
+  for (let d = 1; d <= last; d++) cells.push(d)
+  while (cells.length % 7) cells.push(null)
+
+  const eventsOn = (key: string) => events.filter((e) => e.date === key)
+  const fixedOn = (key: string) => FIXED_HOLIDAYS[key.slice(5)]
+  const saveEvent = (ev: CalEvent) => {
+    setEvents((list) => list.some((e) => e.id === ev.id)
+      ? list.map((e) => (e.id === ev.id ? ev : e))
+      : [...list, ev])
+    setPicked(ev.date)
+    setEditing(null)
+  }
+  const removeEvent = (id: string) => setEvents((list) => list.filter((e) => e.id !== id))
+
+  const pickedEvents = picked ? eventsOn(picked) : []
+
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl font-bold">캘린더</h1>
+        <div className="flex items-center gap-2">
+          <button type="button" onClick={() => move(-1)} className="rounded-lg border border-ink/15 px-3 py-1.5 text-sm hover:border-brand">‹</button>
+          <span className="w-28 text-center font-semibold tabular-nums">{cursor.y}년 {cursor.m + 1}월</span>
+          <button type="button" onClick={() => move(1)} className="rounded-lg border border-ink/15 px-3 py-1.5 text-sm hover:border-brand">›</button>
+          <button type="button" onClick={() => setCursor({ y: now.getFullYear(), m: now.getMonth() })}
+            className="ml-1 rounded-lg border border-ink/15 px-3 py-1.5 text-sm hover:border-brand">오늘</button>
+        </div>
+      </div>
+
+      <div className="mt-5 overflow-hidden rounded-[14px] border border-ink/10 bg-bg">
+        <div className="grid grid-cols-7 bg-surface text-center text-sm font-semibold">
+          {WEEK.map((w, i) => (
+            <div key={w} className={`py-2 ${i === 0 ? 'text-danger' : ''}`}>{w}</div>
+          ))}
+        </div>
+        <div className="grid grid-cols-7">
+          {cells.map((d, idx) => {
+            if (d === null) return <div key={idx} className="min-h-24 border-t border-ink/5 bg-surface/40" />
+            const key = dateKey(cursor.y, cursor.m, d)
+            const dayEvents = eventsOn(key)
+            const fixed = fixedOn(key)
+            const isToday = key === dateKey(now.getFullYear(), now.getMonth(), now.getDate())
+            const isSunday = idx % 7 === 0
+            return (
+              <button key={idx} type="button" onClick={() => setPicked(key)}
+                className={`min-h-24 border-t border-l border-ink/5 p-1.5 text-left align-top hover:bg-surface ${picked === key ? 'ring-2 ring-inset ring-brand' : ''}`}>
+                <span className={`inline-flex h-6 min-w-6 items-center justify-center rounded-full px-1 text-sm tabular-nums
+                  ${isToday ? 'bg-brand font-bold text-white' : ''} ${isSunday || fixed ? 'text-danger' : ''}`}>{d}</span>
+                {fixed && <span className="mt-0.5 block truncate text-[11px] text-danger">{fixed}</span>}
+                <span className="mt-0.5 flex flex-col gap-0.5">
+                  {dayEvents.slice(0, 2).map((e) => (
+                    <span key={e.id} className={`truncate rounded px-1 text-[11px] ${EVENT_TYPES[e.type].cls}`}>{e.title}</span>
+                  ))}
+                  {dayEvents.length > 2 && <span className="text-[11px] opacity-60">+{dayEvents.length - 2}개</span>}
+                </span>
+              </button>
+            )
+          })}
+        </div>
+      </div>
+
+      <section className="mt-5 max-w-2xl rounded-[14px] border border-ink/10 bg-bg p-4">
+        {picked ? (
+          <>
+            <div className="flex items-center justify-between">
+              <h2 className="font-semibold tabular-nums">{picked}</h2>
+              <button type="button" onClick={() => setEditing({ date: picked })}
+                className="rounded-lg bg-brand px-3 py-1.5 text-sm font-semibold text-white">일정 추가</button>
+            </div>
+            <ul className="mt-3 divide-y divide-ink/10 text-sm">
+              {fixedOn(picked) && (
+                <li className="flex items-center gap-2 py-2">
+                  <span className="rounded px-1.5 py-0.5 text-xs bg-danger/15 text-danger">휴일</span>
+                  <span>{fixedOn(picked)} (법정 공휴일)</span>
+                </li>
+              )}
+              {pickedEvents.map((e) => (
+                <li key={e.id} className="flex items-center gap-2 py-2">
+                  <span className={`rounded px-1.5 py-0.5 text-xs ${EVENT_TYPES[e.type].cls}`}>{EVENT_TYPES[e.type].label}</span>
+                  <span className="flex-1">{e.title}{e.memo ? <span className="opacity-60"> · {e.memo}</span> : null}</span>
+                  <button type="button" onClick={() => setEditing({ event: e, date: e.date })} className="text-brand hover:underline">수정</button>
+                  <button type="button" onClick={() => removeEvent(e.id)} className="text-danger hover:underline">삭제</button>
+                </li>
+              ))}
+              {!fixedOn(picked) && pickedEvents.length === 0 && <li className="py-2 opacity-60">등록된 일정이 없습니다.</li>}
+            </ul>
+          </>
+        ) : (
+          <p className="text-sm opacity-70">날짜를 누르면 그날의 휴일·보강·시험 일정을 보고 추가하거나 수정할 수 있습니다.</p>
+        )}
+      </section>
+
+      {editing && (
+        <EventForm key={editing.event?.id ?? `new-${editing.date}`} target={editing}
+          onSave={saveEvent} onCancel={() => setEditing(null)} />
+      )}
+    </>
+  )
+}
+
+function EventForm({ target, onSave, onCancel }: { target: EditTarget; onSave: (e: CalEvent) => void; onCancel: () => void }) {
+  const [date, setDate] = useState(target.date)
+  const [type, setType] = useState<EventType>(target.event?.type ?? 'exam')
+  const [title, setTitle] = useState(target.event?.title ?? '')
+  const [memo, setMemo] = useState(target.event?.memo ?? '')
+  const [error, setError] = useState('')
+
+  const submit = (e: FormEvent) => {
+    e.preventDefault()
+    if (!title.trim()) { setError('일정 이름을 입력해 주세요.'); return }
+    onSave({ id: target.event?.id ?? crypto.randomUUID(), date, type, title: title.trim(), memo: memo.trim() || undefined })
+  }
+
+  return (
+    <div className="fixed inset-0 z-10 flex items-center justify-center bg-ink/30 p-4" role="dialog" aria-modal="true">
+      <form onSubmit={submit} className="w-full max-w-sm rounded-[14px] bg-bg p-5 shadow-lg">
+        <h2 className="mb-4 font-bold">{target.event ? '일정 수정' : '일정 추가'}</h2>
+        {error && <p role="alert" className="mb-3 rounded-lg bg-danger/10 p-2 text-sm text-danger">{error}</p>}
+        <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">날짜</span>
+          <input type="date" value={date} onChange={(e) => setDate(e.target.value)} required className={inputCls} /></label>
+        <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">구분</span>
+          <select value={type} onChange={(e) => setType(e.target.value as EventType)} className={inputCls}>
+            {(Object.keys(EVENT_TYPES) as EventType[]).map((t) => <option key={t} value={t}>{EVENT_TYPES[t].label}</option>)}
+          </select></label>
+        <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">이름</span>
+          <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="예: 중간고사, 프로그래밍 보강" className={inputCls} /></label>
+        <label className="mb-4 block text-sm"><span className="mb-1 block font-medium">메모 (선택)</span>
+          <input type="text" value={memo} onChange={(e) => setMemo(e.target.value)} className={inputCls} /></label>
+        <div className="flex gap-2">
+          <button type="button" onClick={onCancel} className="w-full rounded-lg border border-ink/15 py-2.5 font-semibold">취소</button>
+          <button type="submit" className="w-full rounded-lg bg-brand py-2.5 font-semibold text-white">저장</button>
+        </div>
+      </form>
+    </div>
+  )
+}
+
 /* ================= 앱 ================= */
 
 function Shell() {
@@ -499,7 +678,7 @@ function App() {
       <Route element={<RequireAuth />}>
         <Route element={<Shell />}>
           {menus.map(([path, name, stage]) => (
-            <Route key={path} path={path} element={path === '/settings' ? <SettingsPage /> : path === '/campus' ? <CampusPage /> : path === '/timetable' ? <TimetablePage /> : <><h1 className="text-2xl font-bold">{name}</h1><p className="mt-2">{stage}단계에서 구현합니다.</p></>} />
+            <Route key={path} path={path} element={path === '/settings' ? <SettingsPage /> : path === '/campus' ? <CampusPage /> : path === '/timetable' ? <TimetablePage /> : path === '/calendar' ? <CalendarPage /> : <><h1 className="text-2xl font-bold">{name}</h1><p className="mt-2">{stage}단계에서 구현합니다.</p></>} />
           ))}
           <Route path="*" element={<p>페이지를 찾을 수 없습니다. 메뉴에서 다시 선택해 주세요.</p>} />
         </Route>
