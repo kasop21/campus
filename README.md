@@ -16,4 +16,12 @@ Your Campus, Your Flow.
 - 키를 넣으면 Supabase Auth(이메일+비밀번호)를 사용한다.
 - 로그인하지 않으면 모든 화면이 `/login`으로 이동하고, 로그인 후 원래 화면으로 돌아간다.
 
+## GitHub Pages 배포
+원본(src)은 브라우저가 바로 실행하지 못하므로 **빌드 결과(dist)를 `gh-pages` 브랜치에 올려서** 배포한다.
+1. `npm run build -- --base=/저장소이름/` (예: `--base=/campus/`)
+2. `dist/index.html`을 `dist/404.html`로 복사 (주소로 바로 들어오거나 새로고침해도 앱이 뜨도록)
+3. `dist` 안의 내용을 `gh-pages` 브랜치에 올림
+4. 처음 한 번만 저장소 Settings → Pages → Source를 **Deploy from a branch**, 브랜치 `gh-pages` / `(root)`로 설정
+Supabase를 쓰려면 빌드 전에 `.env.local`에 키를 넣는다(없으면 로컬 모드).
+
 설계: `docs/DESIGN.md`

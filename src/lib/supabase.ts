@@ -76,7 +76,7 @@ function supabaseAuth(sb: SupabaseClient): AuthApi {
       await sb.auth.signOut()
     },
     async requestPasswordReset(email) {
-      const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: `${location.origin}/reset-password` })
+      const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: `${location.origin}${import.meta.env.BASE_URL}reset-password` })
       return error ? fromError(error) : { ok: true }
     },
     async updatePassword(password) {
