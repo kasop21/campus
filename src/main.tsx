@@ -359,6 +359,108 @@ function CampusPage() {
   )
 }
 
+/* ================= 시간표 (학과 · 학년 · 학기별 과목) ================= */
+
+const DEPARTMENTS = [
+  '컴퓨터정보계열', '컴퓨터응용기계계열', '전자정보통신계열', '신재생에너지전기계열',
+  '건축인테리어디자인계열', '스마트경영계열', '국제관광조리계열', '부사관계열',
+  '콘텐츠디자인과', '사회복지과', '유아교육과', '간호학과',
+]
+const DAYS = ['월', '화', '수', '목', '금']
+const HOUR_START = 9
+const HOUR_END = 18
+const ROW = '3rem'
+
+/** day: 1=월 … 5=금, start/end: 시각(시 단위, 예: 9.5 = 9시 30분) */
+type Course = { name: string; day: number; start: number; end: number; room?: string }
+/** 과목 목록. 키는 `학과|학년|학기`. 과목을 이 객체에 추가하면 화면에 나타납니다. */
+const COURSES: Record<string, Course[]> = {}
+
+const selectCls = 'rounded-lg border border-ink/15 bg-bg px-3 py-2 text-sm'
+type TimetableSel = { dept: string; grade: string; semester: string }
+
+function TimetablePage() {
+  const [sel, setSel] = useState<TimetableSel>(() => {
+    const base = { dept: '', grade: '1', semester: '1' }
+    try { return { ...base, ...JSON.parse(localStorage.getItem('cf.timetable') ?? '{}') } } catch { return base }
+  })
+  useEffect(() => { localStorage.setItem('cf.timetable', JSON.stringify(sel)) }, [sel])
+
+  const courses = sel.dept ? COURSES[`${sel.dept}|${sel.grade}|${sel.semester}`] ?? [] : []
+  const pick = (k: keyof TimetableSel) => (e: { target: { value: string } }) => setSel({ ...sel, [k]: e.target.value })
+  const gridHeight = `calc(${HOUR_END - HOUR_START} * ${ROW})`
+
+  return (
+    <>
+      <h1 className="text-2xl font-bold">시간표</h1>
+      <div className="mt-4 flex flex-wrap gap-3">
+        <label className="text-sm">
+          <span className="mr-2 font-medium">학과</span>
+          <select value={sel.dept} onChange={pick('dept')} className={selectCls}>
+            <option value="">선택</option>
+            {DEPARTMENTS.map((d) => <option key={d} value={d}>{d}</option>)}
+          </select>
+        </label>
+        <label className="text-sm">
+          <span className="mr-2 font-medium">학년</span>
+          <select value={sel.grade} onChange={pick('grade')} className={selectCls}>
+            {[1, 2, 3].map((g) => <option key={g} value={g}>{g}학년</option>)}
+          </select>
+        </label>
+        <label className="text-sm">
+          <span className="mr-2 font-medium">학기</span>
+          <select value={sel.semester} onChange={pick('semester')} className={selectCls}>
+            {[1, 2].map((s) => <option key={s} value={s}>{s}학기</option>)}
+          </select>
+        </label>
+      </div>
+
+      {!sel.dept ? (
+        <p className="mt-6 text-sm opacity-70">학과를 선택하면 이번 학기 시간표가 보입니다.</p>
+      ) : courses.length === 0 ? (
+        <p className="mt-6 text-sm opacity-70">{sel.dept} {sel.grade}학년 {sel.semester}학기 과목이 아직 등록되지 않았습니다.</p>
+      ) : (
+        <>
+          <div className="mt-6 overflow-x-auto rounded-[14px] border border-ink/10 bg-bg p-2">
+            <div className="grid min-w-[36rem] grid-cols-[3rem_repeat(5,1fr)] text-sm">
+              <div />
+              {DAYS.map((d) => <div key={d} className="py-2 text-center font-semibold">{d}</div>)}
+              <div className="relative" style={{ height: gridHeight }}>
+                {Array.from({ length: HOUR_END - HOUR_START }, (_, i) => (
+                  <span key={i} className="absolute right-2 -translate-y-1/2 text-xs opacity-60"
+                    style={{ top: `calc(${i} * ${ROW})` }}>{HOUR_START + i}</span>
+                ))}
+              </div>
+              {DAYS.map((_, dayIdx) => (
+                <div key={dayIdx} className="relative border-l border-ink/10" style={{ height: gridHeight }}>
+                  {Array.from({ length: HOUR_END - HOUR_START }, (_, i) => (
+                    <div key={i} className="absolute inset-x-0 border-t border-ink/5" style={{ top: `calc(${i} * ${ROW})` }} />
+                  ))}
+                  {courses.filter((c) => c.day === dayIdx + 1).map((c) => (
+                    <div key={c.name + c.start} className="absolute inset-x-1 overflow-hidden rounded-md bg-brand/15 p-1.5 text-xs text-brand"
+                      style={{ top: `calc(${c.start - HOUR_START} * ${ROW})`, height: `calc(${c.end - c.start} * ${ROW})` }}>
+                      <b className="block truncate">{c.name}</b>
+                      {c.room && <span className="block truncate opacity-80">{c.room}</span>}
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+          </div>
+          <ul className="mt-6 max-w-2xl divide-y divide-ink/10 text-sm">
+            {courses.map((c) => (
+              <li key={c.name + c.start} className="flex justify-between gap-4 py-2">
+                <span className="font-medium">{c.name}</span>
+                <span className="opacity-70">{DAYS[c.day - 1]} {c.start}–{c.end}시{c.room ? ` · ${c.room}` : ''}</span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </>
+  )
+}
+
 /* ================= 앱 ================= */
 
 function Shell() {
@@ -397,7 +499,7 @@ function App() {
       <Route element={<RequireAuth />}>
         <Route element={<Shell />}>
           {menus.map(([path, name, stage]) => (
-            <Route key={path} path={path} element={path === '/settings' ? <SettingsPage /> : path === '/campus' ? <CampusPage /> : <><h1 className="text-2xl font-bold">{name}</h1><p className="mt-2">{stage}단계에서 구현합니다.</p></>} />
+            <Route key={path} path={path} element={path === '/settings' ? <SettingsPage /> : path === '/campus' ? <CampusPage /> : path === '/timetable' ? <TimetablePage /> : <><h1 className="text-2xl font-bold">{name}</h1><p className="mt-2">{stage}단계에서 구현합니다.</p></>} />
           ))}
           <Route path="*" element={<p>페이지를 찾을 수 없습니다. 메뉴에서 다시 선택해 주세요.</p>} />
         </Route>
