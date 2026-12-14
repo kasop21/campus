@@ -1,0 +1,4 @@
+@import "tailwindcss";
+@theme { --color-bg:#fff; --color-surface:#f3f6fb; --color-ink:#14213d; --color-brand:#2f5bea; --color-danger:#d64545; --color-ok:#16845b; --font-sans:"Pretendard Variable",system-ui,sans-serif; }
+:root[data-theme="dark"] { --color-bg:#0f1628; --color-surface:#1a2440; --color-ink:#e8edf8; --color-brand:#7b9bff; }
+body { background:var(--color-bg); color:var(--color-ink); font-family:var(--font-sans); }
