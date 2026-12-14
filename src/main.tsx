@@ -463,7 +463,7 @@ function TimetablePage() {
 
 /* ================= 캘린더 (학사 일정) ================= */
 
-type EventType = 'holiday' | 'makeup' | 'exam' | 'etc'
+type EventType = 'holiday' | 'makeup' | 'exam' | 'etc' | 'assignment'
 type CalEvent = { id: string; date: string; type: EventType; title: string; memo?: string }
 type EditTarget = { event?: CalEvent; date: string }
 
@@ -472,6 +472,7 @@ const EVENT_TYPES: Record<EventType, { label: string; cls: string }> = {
   makeup: { label: '보강', cls: 'bg-ok/15 text-ok' },
   exam: { label: '시험', cls: 'bg-brand/15 text-brand' },
   etc: { label: '일정', cls: 'bg-surface text-ink' },
+  assignment: { label: '과제', cls: 'bg-ink/10 text-ink' },
 }
 /** 날짜가 고정된 법정 공휴일 (음력 명절·대체공휴일은 직접 휴일로 추가) */
 const FIXED_HOLIDAYS: Record<string, string> = {
@@ -628,7 +629,7 @@ function EventForm({ target, onSave, onCancel }: { target: EditTarget; onSave: (
           <input type="date" value={date} onChange={(e) => setDate(e.target.value)} required className={inputCls} /></label>
         <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">구분</span>
           <select value={type} onChange={(e) => setType(e.target.value as EventType)} className={inputCls}>
-            {(Object.keys(EVENT_TYPES) as EventType[]).map((t) => <option key={t} value={t}>{EVENT_TYPES[t].label}</option>)}
+            {(Object.keys(EVENT_TYPES) as EventType[]).filter((t) => t !== 'assignment').map((t) => <option key={t} value={t}>{EVENT_TYPES[t].label}</option>)}
           </select></label>
         <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">이름</span>
           <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="예: 중간고사, 프로그래밍 보강" className={inputCls} /></label>
@@ -805,15 +806,22 @@ const upcomingNotifs = (events: CalEvent[], now: Date) => {
     .filter((x) => x.left >= 0)
     .sort((a, b) => a.left - b.left)
 }
+/** 알림 대상: 캘린더 일정 + 아직 끝내지 않은 과제 */
+const allNotifEvents = (): CalEvent[] => [
+  ...readJSON<CalEvent[]>(CAL_KEY, []),
+  ...readJSON<Assignment[]>(ASG_KEY, [])
+    .filter((a) => a.status !== 'done')
+    .map((a) => ({ id: `asg-${a.id}`, date: a.due, type: 'assignment' as const, title: `${a.title}${a.subject ? ` (${a.subject})` : ''}` })),
+]
 /** 읽지 않은 알림 개수. 바뀔 때마다 'cf:notif' 이벤트로 사이드바에 알린다 */
 const unreadNotifCount = () => {
   const read = readJSON<string[]>(NOTIF_READ_KEY, [])
-  return upcomingNotifs(readJSON<CalEvent[]>(CAL_KEY, []), new Date()).filter((x) => !read.includes(x.e.id)).length
+  return upcomingNotifs(allNotifEvents(), new Date()).filter((x) => !read.includes(x.e.id)).length
 }
 
 function NotificationsPage() {
   const now = new Date()
-  const [events] = useState<CalEvent[]>(() => readJSON<CalEvent[]>(CAL_KEY, []))
+  const [events] = useState<CalEvent[]>(allNotifEvents)
   const [readIds, setReadIds] = useState<string[]>(() => readJSON<string[]>(NOTIF_READ_KEY, []))
   useEffect(() => {
     localStorage.setItem(NOTIF_READ_KEY, JSON.stringify(readIds))
@@ -878,6 +886,179 @@ function NotificationsPage() {
   )
 }
 
+/* ================= 과제 ================= */
+
+type AsgStatus = 'todo' | 'doing' | 'done'
+type Assignment = { id: string; title: string; subject: string; due: string; status: AsgStatus; progress: number; memo?: string }
+const ASG_KEY = 'cf.assignments'
+const ASG_STATUS: Record<AsgStatus, { label: string; cls: string }> = {
+  todo: { label: '할 일', cls: 'bg-surface text-ink' },
+  doing: { label: '진행 중', cls: 'bg-brand/15 text-brand' },
+  done: { label: '완료', cls: 'bg-ok/15 text-ok' },
+}
+
+function AssignmentsPage() {
+  const now = new Date()
+  const todayKey = dateKey(now.getFullYear(), now.getMonth(), now.getDate())
+  const [items, setItems] = useState<Assignment[]>(() => readJSON<Assignment[]>(ASG_KEY, []))
+  useEffect(() => {
+    localStorage.setItem(ASG_KEY, JSON.stringify(items))
+    window.dispatchEvent(new Event('cf:notif'))
+  }, [items])
+  const [filter, setFilter] = useState<'all' | 'late' | AsgStatus>('all')
+  const [editing, setEditing] = useState<Assignment | 'new' | null>(null)
+
+  const isLate = (a: Assignment) => a.status !== 'done' && a.due < todayKey
+  const counts = {
+    all: items.length,
+    late: items.filter(isLate).length,
+    todo: items.filter((a) => a.status === 'todo').length,
+    doing: items.filter((a) => a.status === 'doing').length,
+    done: items.filter((a) => a.status === 'done').length,
+  }
+  const shown = items
+    .filter((a) => (filter === 'all' ? true : filter === 'late' ? isLate(a) : a.status === filter))
+    .sort((a, b) => Number(a.status === 'done') - Number(b.status === 'done') || a.due.localeCompare(b.due))
+
+  const save = (a: Assignment) => {
+    setItems((list) => (list.some((x) => x.id === a.id) ? list.map((x) => (x.id === a.id ? a : x)) : [...list, a]))
+    setEditing(null)
+  }
+  const nextStatus = (a: Assignment) => {
+    const next: AsgStatus = a.status === 'todo' ? 'doing' : a.status === 'doing' ? 'done' : 'todo'
+    setItems((list) => list.map((x) => (x.id !== a.id ? x : {
+      ...x,
+      status: next,
+      progress: next === 'done' ? 100 : next === 'todo' ? 0 : x.progress,
+    })))
+  }
+  const remove = (id: string) => setItems((list) => list.filter((x) => x.id !== id))
+
+  const chips: { key: 'all' | 'late' | AsgStatus; label: string }[] = [
+    { key: 'all', label: `전체 ${counts.all}` },
+    { key: 'late', label: `지연 ${counts.late}` },
+    { key: 'todo', label: `할 일 ${counts.todo}` },
+    { key: 'doing', label: `진행 중 ${counts.doing}` },
+    { key: 'done', label: `완료 ${counts.done}` },
+  ]
+
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl font-bold">과제</h1>
+        <button type="button" onClick={() => setEditing('new')}
+          className="rounded-lg bg-brand px-3 py-2 text-sm font-semibold text-white">과제 추가</button>
+      </div>
+
+      <div className="mt-4 flex flex-wrap gap-2">
+        {chips.map((c) => (
+          <button key={c.key} type="button" onClick={() => setFilter(c.key)}
+            className={`rounded-full border px-3 py-1 text-sm ${filter === c.key ? 'border-brand bg-brand/10 font-semibold text-brand' : 'border-ink/15'}`}>
+            {c.label}
+          </button>
+        ))}
+      </div>
+
+      {shown.length === 0 ? (
+        <p className="mt-6 rounded-[14px] border border-ink/10 bg-bg p-5 text-sm opacity-80">
+          {items.length === 0 ? '등록된 과제가 없습니다. 과제 추가를 눌러 마감일과 함께 등록해 보세요.' : '이 조건에 맞는 과제가 없습니다.'}
+        </p>
+      ) : (
+        <ul className="mt-5 max-w-3xl space-y-3">
+          {shown.map((a) => {
+            const late = isLate(a)
+            const left = daysUntil(a.due, now)
+            const dday = a.status === 'done' ? '완료' : late ? `D+${Math.abs(left)}` : left === 0 ? 'D-DAY' : `D-${left}`
+            const label = late ? { label: '지연', cls: 'bg-danger/15 text-danger' } : ASG_STATUS[a.status]
+            return (
+              <li key={a.id} className="flex gap-4 rounded-[14px] border border-ink/10 bg-bg p-4">
+                <span className={`flex h-12 w-16 shrink-0 items-center justify-center rounded-xl text-sm font-bold tabular-nums
+                  ${late ? 'bg-danger text-white' : a.status === 'done' ? 'bg-ok/15 text-ok' : 'bg-brand/15 text-brand'}`}>{dday}</span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <b className="truncate">{a.title}</b>
+                    <span className={`rounded px-1.5 py-0.5 text-xs ${label.cls}`}>{label.label}</span>
+                  </div>
+                  <p className="mt-0.5 text-xs opacity-60 tabular-nums">{a.subject ? `${a.subject} · ` : ''}마감 {a.due}</p>
+                  <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-surface">
+                    <div className="h-full bg-brand" style={{ width: `${a.progress}%` }} />
+                  </div>
+                  <p className="mt-1 text-xs opacity-60 tabular-nums">진행률 {a.progress}%</p>
+                  <div className="mt-2 flex gap-3 text-sm">
+                    <button type="button" onClick={() => nextStatus(a)} className="text-brand hover:underline">
+                      {a.status === 'todo' ? '진행 시작' : a.status === 'doing' ? '완료 처리' : '다시 할 일로'}
+                    </button>
+                    <button type="button" onClick={() => setEditing(a)} className="hover:underline">수정</button>
+                    <button type="button" onClick={() => remove(a.id)} className="text-danger hover:underline">삭제</button>
+                  </div>
+                </div>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+
+      {editing && (
+        <AssignmentForm key={editing === 'new' ? 'new' : editing.id} initial={editing === 'new' ? undefined : editing}
+          onSave={save} onCancel={() => setEditing(null)} />
+      )}
+    </>
+  )
+}
+
+function AssignmentForm({ initial, onSave, onCancel }: { initial?: Assignment; onSave: (a: Assignment) => void; onCancel: () => void }) {
+  const [title, setTitle] = useState(initial?.title ?? '')
+  const [subject, setSubject] = useState(initial?.subject ?? '')
+  const [due, setDue] = useState(initial?.due ?? '')
+  const [status, setStatus] = useState<AsgStatus>(initial?.status ?? 'todo')
+  const [progress, setProgress] = useState(initial?.progress ?? 0)
+  const [memo, setMemo] = useState(initial?.memo ?? '')
+  const [error, setError] = useState('')
+
+  const submit = (e: FormEvent) => {
+    e.preventDefault()
+    if (!title.trim()) { setError('과제 이름을 입력해 주세요.'); return }
+    if (!due) { setError('마감일을 선택해 주세요.'); return }
+    onSave({
+      id: initial?.id ?? crypto.randomUUID(),
+      title: title.trim(),
+      subject: subject.trim(),
+      due,
+      status,
+      progress: status === 'done' ? 100 : progress,
+      memo: memo.trim() || undefined,
+    })
+  }
+
+  return (
+    <div className="fixed inset-0 z-10 flex items-center justify-center bg-ink/30 p-4" role="dialog" aria-modal="true">
+      <form onSubmit={submit} className="max-h-[90vh] w-full max-w-sm overflow-y-auto rounded-[14px] bg-bg p-5 shadow-lg">
+        <h2 className="mb-4 font-bold">{initial ? '과제 수정' : '과제 추가'}</h2>
+        {error && <p role="alert" className="mb-3 rounded-lg bg-danger/10 p-2 text-sm text-danger">{error}</p>}
+        <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">과제 이름</span>
+          <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} className={inputCls} /></label>
+        <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">과목 (선택)</span>
+          <input type="text" value={subject} onChange={(e) => setSubject(e.target.value)} placeholder="예: 프로그래밍 기초" className={inputCls} /></label>
+        <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">마감일</span>
+          <input type="date" value={due} onChange={(e) => setDue(e.target.value)} className={inputCls} /></label>
+        <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">상태</span>
+          <select value={status} onChange={(e) => setStatus(e.target.value as AsgStatus)} className={inputCls}>
+            {(Object.keys(ASG_STATUS) as AsgStatus[]).map((s) => <option key={s} value={s}>{ASG_STATUS[s].label}</option>)}
+          </select></label>
+        <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">진행률 {status === 'done' ? 100 : progress}%</span>
+          <input type="range" min={0} max={100} step={5} value={status === 'done' ? 100 : progress} disabled={status === 'done'}
+            onChange={(e) => setProgress(Number(e.target.value))} className="w-full accent-brand" /></label>
+        <label className="mb-4 block text-sm"><span className="mb-1 block font-medium">메모 (선택)</span>
+          <input type="text" value={memo} onChange={(e) => setMemo(e.target.value)} className={inputCls} /></label>
+        <div className="flex gap-2">
+          <button type="button" onClick={onCancel} className="w-full rounded-lg border border-ink/15 py-2.5 font-semibold">취소</button>
+          <button type="submit" className="w-full rounded-lg bg-brand py-2.5 font-semibold text-white">저장</button>
+        </div>
+      </form>
+    </div>
+  )
+}
+
 /* ================= 앱 ================= */
 
 function Shell() {
@@ -930,7 +1111,7 @@ function App() {
       <Route element={<RequireAuth />}>
         <Route element={<Shell />}>
           {menus.map(([path, name, stage]) => (
-            <Route key={path} path={path} element={path === '/' ? <HomePage /> : path === '/settings' ? <SettingsPage /> : path === '/campus' ? <CampusPage /> : path === '/timetable' ? <TimetablePage /> : path === '/calendar' ? <CalendarPage /> : path === '/notifications' ? <NotificationsPage /> : <><h1 className="text-2xl font-bold">{name}</h1><p className="mt-2">{stage}단계에서 구현합니다.</p></>} />
+            <Route key={path} path={path} element={path === '/' ? <HomePage /> : path === '/settings' ? <SettingsPage /> : path === '/campus' ? <CampusPage /> : path === '/timetable' ? <TimetablePage /> : path === '/calendar' ? <CalendarPage /> : path === '/notifications' ? <NotificationsPage /> : path === '/assignments' ? <AssignmentsPage /> : <><h1 className="text-2xl font-bold">{name}</h1><p className="mt-2">{stage}단계에서 구현합니다.</p></>} />
           ))}
           <Route path="*" element={<p>페이지를 찾을 수 없습니다. 메뉴에서 다시 선택해 주세요.</p>} />
         </Route>
