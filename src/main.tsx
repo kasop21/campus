@@ -2542,6 +2542,410 @@ function FilesView({ sb, meId }: { sb: SupabaseClient; meId: string }) {
   )
 }
 
+/* ================= 생활비 (수입·지출, 소비 분석, 월 예산, 저축 목표, Supabase 연결 시 사용) ================= */
+
+type TxKind = 'income' | 'expense'
+type Tx = { id: string; kind: TxKind; amount: number; category: string; memo: string; date: string }
+type TxValues = { kind: TxKind; amount: number; category: string; memo: string; date: string }
+type SavingEntry = { id: string; amount: number; date: string; memo: string }
+type SavingGoal = { id: string; name: string; target: number; entries: SavingEntry[] }
+
+const EXPENSE_CATS = ['식비', '교통비', '쇼핑', '여가', '생활용품', '통신', '기타']
+const INCOME_CATS = ['용돈', '아르바이트', '장학금', '기타']
+const won = (n: number) => `${Math.round(n).toLocaleString('ko-KR')}원`
+const sumTx = (xs: Tx[]) => xs.reduce((a, t) => a + t.amount, 0)
+const shiftYm = (ym: string, d: number) => {
+  const [y, m] = ym.split('-').map(Number)
+  const dt = new Date(Date.UTC(y, m - 1 + d, 1))
+  return `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}`
+}
+const ymLabel = (ym: string) => { const [y, m] = ym.split('-'); return `${y}년 ${Number(m)}월` }
+
+async function loadMoney(sb: SupabaseClient, meId: string) {
+  const [tx, st, gl, en] = await Promise.all([
+    sb.from('expenses').select('id, kind, amount, category, memo, spent_on').order('spent_on', { ascending: false }).limit(2000),
+    sb.from('user_settings').select('monthly_budget').eq('user_id', meId).maybeSingle(),
+    sb.from('savings_goals').select('id, name, target_amount').order('created_at'),
+    sb.from('savings_entries').select('id, goal_id, amount, saved_on, memo').order('saved_on', { ascending: false }),
+  ])
+  check(tx.error); check(st.error); check(gl.error); check(en.error)
+  const entries = (en.data ?? []) as Row[]
+  return {
+    txs: ((tx.data ?? []) as Row[]).map((r): Tx => ({
+      id: r.id, kind: r.kind, amount: Number(r.amount), category: r.category, memo: r.memo ?? '', date: r.spent_on,
+    })),
+    budget: Number((st.data as Row | null)?.monthly_budget ?? 0),
+    goals: ((gl.data ?? []) as Row[]).map((g): SavingGoal => ({
+      id: g.id, name: g.name, target: Number(g.target_amount),
+      entries: entries.filter((e) => e.goal_id === g.id).map((e): SavingEntry => ({
+        id: e.id, amount: Number(e.amount), date: e.saved_on, memo: e.memo ?? '',
+      })),
+    })),
+  }
+}
+
+function ExpensesPage() {
+  const { user } = useAuth()
+  if (!supabase) {
+    return (
+      <>
+        <h1 className="text-2xl font-bold">생활비</h1>
+        <p className="mt-4 text-sm opacity-70">생활비 기록은 Supabase에 연결된 상태에서만 저장됩니다. 로컬 모드에서는 사용할 수 없습니다.</p>
+      </>
+    )
+  }
+  if (!user) return null
+  return <ExpensesView sb={supabase} meId={user.id} />
+}
+
+function TxForm({ initial, onSave, onCancel }: { initial?: Tx; onSave: (v: TxValues) => void; onCancel?: () => void }) {
+  const [kind, setKind] = useState<TxKind>(initial?.kind ?? 'expense')
+  const [amount, setAmount] = useState(initial ? String(initial.amount) : '')
+  const [category, setCategory] = useState(initial?.category ?? '')
+  const [memo, setMemo] = useState(initial?.memo ?? '')
+  const [date, setDate] = useState(initial?.date ?? todayKey(new Date()))
+  const [err, setErr] = useState('')
+  const cats = kind === 'income' ? INCOME_CATS : EXPENSE_CATS
+  const cat = cats.includes(category) ? category : cats[0]
+
+  const submit = (e: FormEvent) => {
+    e.preventDefault()
+    const n = Number(amount.replace(/,/g, ''))
+    if (!Number.isInteger(n) || n <= 0) { setErr('금액은 1원 이상의 숫자로 입력해 주세요.'); return }
+    if (!date) { setErr('날짜를 선택해 주세요.'); return }
+    setErr('')
+    onSave({ kind, amount: n, category: cat, memo: memo.trim(), date })
+    if (!initial) { setAmount(''); setMemo('') }
+  }
+
+  return (
+    <form onSubmit={submit} noValidate className="grid gap-3 text-sm sm:grid-cols-2 md:grid-cols-[8rem_9rem_1fr_9rem_1fr_auto] md:items-end">
+      <div className="flex gap-1">
+        {(['expense', 'income'] as TxKind[]).map((k) => (
+          <button key={k} type="button" onClick={() => setKind(k)}
+            className={`flex-1 rounded-lg border px-2 py-2 ${kind === k ? (k === 'income' ? 'border-ok bg-ok/10 font-semibold text-ok' : 'border-danger bg-danger/10 font-semibold text-danger') : 'border-ink/15'}`}>
+            {k === 'expense' ? '지출' : '수입'}
+          </button>
+        ))}
+      </div>
+      <label><span className="mb-1 block font-medium">금액</span>
+        <input inputMode="numeric" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="예: 12000" className={inputCls} /></label>
+      <label><span className="mb-1 block font-medium">항목</span>
+        <select value={cat} onChange={(e) => setCategory(e.target.value)} className={inputCls}>
+          {cats.map((c) => <option key={c} value={c}>{c}</option>)}
+        </select></label>
+      <label><span className="mb-1 block font-medium">날짜</span>
+        <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={inputCls} /></label>
+      <label><span className="mb-1 block font-medium">메모 (선택)</span>
+        <input value={memo} onChange={(e) => setMemo(e.target.value)} placeholder="예: 학식, 버스" className={inputCls} /></label>
+      <div className="flex gap-2">
+        {onCancel && <button type="button" onClick={onCancel} className="rounded-lg border border-ink/15 px-3 py-2 font-semibold">취소</button>}
+        <button type="submit" className="rounded-lg bg-brand px-4 py-2 font-semibold text-white">{initial ? '저장' : '기록'}</button>
+      </div>
+      {err && <p role="alert" className="text-danger sm:col-span-2 md:col-span-6">{err}</p>}
+    </form>
+  )
+}
+
+function TxRow({ t, onSave, onDelete }: { t: Tx; onSave: (v: TxValues) => void; onDelete: () => void }) {
+  const [editing, setEditing] = useState(false)
+  if (editing) {
+    return (
+      <li className="py-3">
+        <TxForm initial={t} onSave={(v) => { onSave(v); setEditing(false) }} onCancel={() => setEditing(false)} />
+      </li>
+    )
+  }
+  const income = t.kind === 'income'
+  return (
+    <li className="flex flex-wrap items-center gap-3 py-2.5 text-sm">
+      <span className="w-12 shrink-0 tabular-nums opacity-70">{t.date.slice(5).replace('-', '/')}</span>
+      <span className={`rounded px-1.5 py-0.5 text-xs ${income ? 'bg-ok/15 text-ok' : 'bg-danger/10 text-danger'}`}>{income ? '수입' : '지출'}</span>
+      <span className="w-20 shrink-0 opacity-70">{t.category}</span>
+      <span className="min-w-0 flex-1 truncate">{t.memo || '-'}</span>
+      <b className={`tabular-nums ${income ? 'text-ok' : ''}`}>{income ? '+' : '-'}{won(t.amount)}</b>
+      <button type="button" onClick={() => setEditing(true)} className="hover:underline">수정</button>
+      <button type="button" onClick={onDelete} className="text-danger hover:underline">삭제</button>
+    </li>
+  )
+}
+
+function BudgetCard({ budget, spent, onSave }: { budget: number; spent: number; onSave: (n: number) => void }) {
+  const [text, setText] = useState(budget ? String(budget) : '')
+  const remain = budget - spent
+  const over = budget > 0 && spent > budget
+  const near = budget > 0 && !over && spent >= budget * 0.8
+  const pct = budget ? Math.min(100, Math.round((spent / budget) * 100)) : 0
+  const submit = (e: FormEvent) => {
+    e.preventDefault()
+    const n = Number(text.replace(/,/g, ''))
+    if (!Number.isInteger(n) || n < 0) return
+    onSave(n)
+  }
+  return (
+    <>
+      <form onSubmit={submit} className="mt-3 flex flex-wrap items-end gap-2 text-sm">
+        <label className="min-w-48 flex-1"><span className="mb-1 block font-medium">이번 달 예산 (원)</span>
+          <input inputMode="numeric" value={text} onChange={(e) => setText(e.target.value)} placeholder="예: 400000" className={inputCls} /></label>
+        <button type="submit" className="rounded-lg bg-brand px-4 py-2 font-semibold text-white">예산 저장</button>
+      </form>
+      <p className="mt-1 text-xs opacity-60">예산은 매달 같은 금액으로 적용됩니다.</p>
+      {budget > 0 ? (
+        <>
+          <ul className="mt-4 grid grid-cols-3 gap-3">
+            <li className="rounded-xl bg-surface p-3"><p className="text-xs opacity-70">현재까지 사용</p><p className="mt-1 font-bold tabular-nums">{won(spent)}</p></li>
+            <li className="rounded-xl bg-surface p-3"><p className="text-xs opacity-70">남은 예산</p>
+              <p className={`mt-1 font-bold tabular-nums ${over ? 'text-danger' : ''}`}>{over ? `-${won(-remain)}` : won(remain)}</p></li>
+            <li className="rounded-xl bg-surface p-3"><p className="text-xs opacity-70">사용 비율</p><p className="mt-1 font-bold tabular-nums">{Math.round((spent / budget) * 100)}%</p></li>
+          </ul>
+          <div className="mt-3 h-2.5 overflow-hidden rounded-full bg-surface">
+            <div className={`h-full ${over ? 'bg-danger' : near ? 'bg-amber-500' : 'bg-brand'}`} style={{ width: `${pct}%` }} />
+          </div>
+          {over && <p role="alert" className="mt-3 rounded-lg bg-danger/10 p-3 text-sm font-semibold text-danger">예산을 {won(-remain)} 초과했습니다.</p>}
+          {near && <p role="status" className="mt-3 rounded-lg bg-amber-100 p-3 text-sm text-amber-800">예산의 80%를 넘게 사용했습니다. 남은 예산은 {won(remain)}입니다.</p>}
+        </>
+      ) : (
+        <p className="mt-4 text-sm opacity-70">예산을 정하면 사용 금액과 남은 예산, 초과 알림이 보입니다.</p>
+      )}
+    </>
+  )
+}
+
+function SavingCard({ goal, onAddEntry, onDeleteEntry, onDeleteGoal }: {
+  goal: SavingGoal
+  onAddEntry: (v: { amount: number; date: string; memo: string }) => void
+  onDeleteEntry: (id: string) => void
+  onDeleteGoal: () => void
+}) {
+  const saved = goal.entries.reduce((a, e) => a + e.amount, 0)
+  const pct = goal.target ? Math.min(100, Math.round((saved / goal.target) * 100)) : 0
+  const [amount, setAmount] = useState('')
+  const [date, setDate] = useState(todayKey(new Date()))
+  const [memo, setMemo] = useState('')
+  const [err, setErr] = useState('')
+  const add = (e: FormEvent) => {
+    e.preventDefault()
+    const n = Number(amount.replace(/,/g, ''))
+    if (!Number.isInteger(n) || n <= 0) { setErr('저축 금액을 1원 이상으로 입력해 주세요.'); return }
+    setErr('')
+    onAddEntry({ amount: n, date, memo: memo.trim() })
+    setAmount(''); setMemo('')
+  }
+  return (
+    <article className="rounded-xl border border-ink/10 p-4">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h3 className="font-bold">{goal.name}</h3>
+          <p className="mt-0.5 text-xs opacity-70 tabular-nums">{won(saved)} / {won(goal.target)}</p>
+        </div>
+        <div className="flex items-center gap-3 text-sm">
+          <span className="font-semibold tabular-nums text-brand">{pct}%{pct >= 100 ? ' 달성!' : ''}</span>
+          <button type="button" onClick={onDeleteGoal} className="text-danger hover:underline">목표 삭제</button>
+        </div>
+      </div>
+      <div className="mt-2 h-2.5 overflow-hidden rounded-full bg-surface">
+        <div className="h-full bg-ok" style={{ width: `${pct}%` }} />
+      </div>
+      <form onSubmit={add} noValidate className="mt-3 grid gap-2 text-sm sm:grid-cols-[9rem_9rem_1fr_auto] sm:items-end">
+        <label><span className="mb-1 block text-xs font-medium">저축 금액</span>
+          <input inputMode="numeric" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="예: 50000" className={inputCls} /></label>
+        <label><span className="mb-1 block text-xs font-medium">날짜</span>
+          <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={inputCls} /></label>
+        <label><span className="mb-1 block text-xs font-medium">메모 (선택)</span>
+          <input value={memo} onChange={(e) => setMemo(e.target.value)} className={inputCls} /></label>
+        <button type="submit" className="rounded-lg border border-ink/15 px-3 py-2 font-semibold hover:border-brand">저축 기록</button>
+      </form>
+      {err && <p role="alert" className="mt-2 text-xs text-danger">{err}</p>}
+      {goal.entries.length > 0 && (
+        <ul className="mt-3 divide-y divide-ink/10 text-sm">
+          {goal.entries.map((e) => (
+            <li key={e.id} className="flex items-center gap-3 py-1.5">
+              <span className="w-20 shrink-0 tabular-nums opacity-70">{e.date}</span>
+              <span className="min-w-0 flex-1 truncate">{e.memo || '저축'}</span>
+              <b className="tabular-nums">{won(e.amount)}</b>
+              <button type="button" onClick={() => onDeleteEntry(e.id)} className="text-danger hover:underline">삭제</button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </article>
+  )
+}
+
+function ExpensesView({ sb, meId }: { sb: SupabaseClient; meId: string }) {
+  const [data, setData] = useState<{ txs: Tx[]; budget: number; goals: SavingGoal[] }>({ txs: [], budget: 0, goals: [] })
+  const [ready, setReady] = useState(false)
+  const [ym, setYm] = useState(() => todayKey(new Date()).slice(0, 7))
+  const [goalName, setGoalName] = useState('')
+  const [goalTarget, setGoalTarget] = useState('')
+  const [goalErr, setGoalErr] = useState('')
+
+  const refresh = useCallback(async () => {
+    try { setData(await loadMoney(sb, meId)) } catch (e) { alert(`불러오지 못했습니다.\n${(e as Error).message}`) }
+    setReady(true)
+  }, [sb, meId])
+  useEffect(() => { refresh() }, [refresh])
+
+  const act = async (fn: () => Promise<unknown>) => {
+    try { await fn(); await refresh() } catch (e) { alert((e as Error).message) }
+  }
+
+  if (!ready) return <p className="text-sm opacity-70">불러오는 중…</p>
+
+  const { txs, budget, goals } = data
+  const monthTx = txs.filter((t) => t.date.startsWith(ym))
+  const expenses = monthTx.filter((t) => t.kind === 'expense')
+  const incomes = monthTx.filter((t) => t.kind === 'income')
+  const spent = sumTx(expenses)
+  const earned = sumTx(incomes)
+  const byCat = Array.from(
+    expenses.reduce((m, t) => m.set(t.category, (m.get(t.category) ?? 0) + t.amount), new Map<string, number>()),
+  ).sort((a, b) => b[1] - a[1])
+  const catSum = (names: string[]) => expenses.filter((t) => names.includes(t.category)).reduce((a, t) => a + t.amount, 0)
+
+  // ① 기록
+  const saveTx = (v: TxValues, id?: string) => act(async () => {
+    const row = { kind: v.kind, amount: v.amount, category: v.category, memo: v.memo || null, spent_on: v.date }
+    const r = id ? await sb.from('expenses').update(row).eq('id', id) : await sb.from('expenses').insert(row)
+    check(r.error)
+  })
+  const removeTx = (id: string) => {
+    if (!confirm('이 내역을 삭제할까요?')) return
+    act(async () => { check((await sb.from('expenses').delete().eq('id', id)).error) })
+  }
+
+  // ③ 예산
+  const saveBudget = (n: number) => act(async () => {
+    check((await sb.from('user_settings').upsert({ user_id: meId, monthly_budget: n }, { onConflict: 'user_id' })).error)
+  })
+
+  // ④ 저축 목표
+  const addGoal = (e: FormEvent) => {
+    e.preventDefault()
+    const n = Number(goalTarget.replace(/,/g, ''))
+    if (!goalName.trim()) { setGoalErr('목표 이름을 입력해 주세요.'); return }
+    if (!Number.isInteger(n) || n <= 0) { setGoalErr('목표 금액을 1원 이상으로 입력해 주세요.'); return }
+    setGoalErr('')
+    act(async () => {
+      check((await sb.from('savings_goals').insert({ name: goalName.trim(), target_amount: n })).error)
+      setGoalName(''); setGoalTarget('')
+    })
+  }
+  const deleteGoal = (g: SavingGoal) => {
+    if (!confirm(`'${g.name}' 목표를 삭제할까요? 저축 기록도 함께 삭제됩니다.`)) return
+    act(async () => { check((await sb.from('savings_goals').delete().eq('id', g.id)).error) })
+  }
+  const addEntry = (g: SavingGoal, v: { amount: number; date: string; memo: string }) => act(async () => {
+    check((await sb.from('savings_entries').insert({ goal_id: g.id, amount: v.amount, saved_on: v.date, memo: v.memo || null })).error)
+  })
+  const deleteEntry = (id: string) => act(async () => { check((await sb.from('savings_entries').delete().eq('id', id)).error) })
+
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl font-bold">생활비</h1>
+        <div className="flex items-center gap-2 text-sm">
+          <button type="button" onClick={() => setYm(shiftYm(ym, -1))} className="rounded-lg border border-ink/15 px-3 py-1.5 hover:border-brand">‹</button>
+          <span className="w-28 text-center font-semibold tabular-nums">{ymLabel(ym)}</span>
+          <button type="button" onClick={() => setYm(shiftYm(ym, 1))} className="rounded-lg border border-ink/15 px-3 py-1.5 hover:border-brand">›</button>
+          <button type="button" onClick={() => setYm(todayKey(new Date()).slice(0, 7))} className="ml-1 rounded-lg border border-ink/15 px-3 py-1.5 hover:border-brand">이번 달</button>
+        </div>
+      </div>
+
+      <ul className="mt-5 grid grid-cols-3 gap-3">
+        <li className="rounded-[14px] border border-ink/10 bg-bg p-4"><p className="text-xs opacity-70">이번 달 수입</p><p className="mt-1 text-xl font-bold tabular-nums text-ok">{won(earned)}</p></li>
+        <li className="rounded-[14px] border border-ink/10 bg-bg p-4"><p className="text-xs opacity-70">이번 달 지출</p><p className="mt-1 text-xl font-bold tabular-nums text-danger">{won(spent)}</p></li>
+        <li className="rounded-[14px] border border-ink/10 bg-bg p-4"><p className="text-xs opacity-70">수입 - 지출</p><p className="mt-1 text-xl font-bold tabular-nums">{won(earned - spent)}</p></li>
+      </ul>
+
+      <section className={`mt-5 ${card}`}>
+        <h2 className="font-bold">① 수입 및 지출 관리</h2>
+        <div className="mt-3">
+          <TxForm onSave={(v) => saveTx(v)} />
+        </div>
+        <p className="mt-2 text-xs opacity-60">수입은 용돈과 아르바이트 등을, 지출은 식비·교통비·쇼핑 등을 기록합니다.</p>
+      </section>
+
+      <div className="mt-5 grid gap-5 lg:grid-cols-2">
+        <section className={card}>
+          <h2 className="font-bold">② 소비 분석</h2>
+          {spent === 0 ? (
+            <p className="mt-3 text-sm opacity-70">{ymLabel(ym)}에 기록된 지출이 없습니다.</p>
+          ) : (
+            <>
+              <ul className="mt-3 grid grid-cols-2 gap-3 text-sm">
+                <li className="rounded-xl bg-surface p-3"><p className="text-xs opacity-70">식비</p><p className="mt-1 font-bold tabular-nums">{won(catSum(['식비']))}</p></li>
+                <li className="rounded-xl bg-surface p-3"><p className="text-xs opacity-70">교통비</p><p className="mt-1 font-bold tabular-nums">{won(catSum(['교통비']))}</p></li>
+                <li className="col-span-2 rounded-xl bg-surface p-3"><p className="text-xs opacity-70">쇼핑 및 여가</p>
+                  <p className="mt-1 font-bold tabular-nums">{won(catSum(['쇼핑', '여가']))}</p></li>
+              </ul>
+              <h3 className="mt-5 text-sm font-semibold">항목별 소비 비율</h3>
+              <ul className="mt-2 space-y-2 text-sm">
+                {byCat.map(([cat, amt]) => {
+                  const share = Math.round((amt / spent) * 100)
+                  return (
+                    <li key={cat}>
+                      <div className="flex justify-between"><span>{cat}</span><span className="tabular-nums">{won(amt)} · {share}%</span></div>
+                      <div className="mt-1 h-2 overflow-hidden rounded-full bg-surface"><div className="h-full bg-brand" style={{ width: `${share}%` }} /></div>
+                    </li>
+                  )
+                })}
+              </ul>
+            </>
+          )}
+        </section>
+
+        <section className={card}>
+          <h2 className="font-bold">③ 월간 예산 설정</h2>
+          <BudgetCard budget={budget} spent={spent} onSave={saveBudget} />
+        </section>
+      </div>
+
+      <section className={`mt-5 ${card}`}>
+        <h2 className="font-bold">④ 저축 목표</h2>
+        <form onSubmit={addGoal} noValidate className="mt-3 flex flex-wrap items-end gap-2 text-sm">
+          <label className="min-w-48 flex-1"><span className="mb-1 block font-medium">목표 이름</span>
+            <input value={goalName} onChange={(e) => setGoalName(e.target.value)} placeholder="예: 노트북 구매" className={inputCls} /></label>
+          <label><span className="mb-1 block font-medium">목표 금액 (원)</span>
+            <input inputMode="numeric" value={goalTarget} onChange={(e) => setGoalTarget(e.target.value)} placeholder="예: 1000000" className={inputCls} /></label>
+          <button type="submit" className="rounded-lg bg-brand px-4 py-2 font-semibold text-white">목표 추가</button>
+        </form>
+        {goalErr && <p role="alert" className="mt-2 text-sm text-danger">{goalErr}</p>}
+        {goals.length === 0 ? (
+          <p className="mt-4 text-sm opacity-70">아직 저축 목표가 없습니다. 목표 금액을 정하고 저축할 때마다 기록해 보세요.</p>
+        ) : (
+          <div className="mt-4 grid gap-3 lg:grid-cols-2">
+            {goals.map((g) => (
+              <SavingCard key={g.id} goal={g}
+                onAddEntry={(v) => addEntry(g, v)}
+                onDeleteEntry={deleteEntry}
+                onDeleteGoal={() => deleteGoal(g)} />
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section className={`mt-5 ${card}`}>
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 className="font-bold">⑤ 소비 내역</h2>
+          <span className="text-sm opacity-60">{ymLabel(ym)} · {monthTx.length}건</span>
+        </div>
+        {monthTx.length === 0 ? (
+          <p className="mt-4 text-sm opacity-70">이 달에 기록된 내역이 없습니다. 위의 ① 입력 칸에서 추가해 보세요.</p>
+        ) : (
+          <ul className="mt-2 divide-y divide-ink/10">
+            {monthTx.map((t) => (
+              <TxRow key={t.id} t={t}
+                onSave={(v) => saveTx(v, t.id)}
+                onDelete={() => removeTx(t.id)} />
+            ))}
+          </ul>
+        )}
+      </section>
+    </>
+  )
+}
+
 /* ================= 앱 ================= */
 
 function Shell() {
@@ -2593,7 +2997,7 @@ function App() {
               path === '/campus' ? <CampusPage /> :
               path === '/timetable' ? <TimetablePage /> :
               path === '/calendar' ? <CalendarPage /> :
-              path === '/notifications' ? <NotificationsPage /> : path === '/focus' ? <FocusPage /> : path === '/analytics' ? <AnalyticsPage /> : path === '/projects' ? <ProjectsPage /> : path === '/files' ? <FilesPage /> :
+              path === '/notifications' ? <NotificationsPage /> : path === '/focus' ? <FocusPage /> : path === '/analytics' ? <AnalyticsPage /> : path === '/projects' ? <ProjectsPage /> : path === '/files' ? <FilesPage /> : path === '/expenses' ? <ExpensesPage /> :
               path === '/assignments' ? <AssignmentsPage /> :
               <><h1 className="text-2xl font-bold">{name}</h1><p className="mt-2">{stage}단계에서 구현합니다.</p></>
             } />
