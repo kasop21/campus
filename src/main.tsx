@@ -9,7 +9,7 @@ import './index.css'
 const menus: [path: string, name: string, stage: number][] = [
   ['/', '홈', 4], ['/assignments', '과제', 5], ['/timetable', '시간표', 6], ['/calendar', '캘린더', 7],
   ['/projects', '팀 프로젝트', 10], ['/focus', '집중', 8], ['/campus', '캠퍼스', 11], ['/expenses', '생활비', 9],
-  ['/files', '자료 보관함', 9], ['/analytics', '학업 분석', 8], ['/notifications', '알림', 11], ['/settings', '설정', 3],
+  ['/files', '자료 보관함', 9], ['/analytics', '학업 분석', 8], ['/notifications', '알림', 11], ['/career', '진로·성장', 12], ['/settings', '설정', 3],
 ]
 
 /* ================= 도메인 타입 ================= */
@@ -2968,6 +2968,395 @@ function ExpensesView({ sb, meId }: { sb: SupabaseClient; meId: string }) {
   )
 }
 
+/* ================= 진로 및 성장 관리 (① 진로 목표 · ② 자격증 준비 · ③ 포트폴리오 · ④ 학기별 성장 기록, Supabase 연결 시 사용) ================= */
+
+/** 진로 분야별 추천 자격증 (시작점입니다. 응시 조건과 최신 정보는 큐넷 등 해당 기관에서 꼭 확인하세요) */
+const CAREER_FIELDS: { key: string; label: string; certs: string[] }[] = [
+  { key: 'it', label: 'IT·소프트웨어 개발', certs: ['정보처리기사', 'SQLD', '컴퓨터활용능력 1급'] },
+  { key: 'data', label: '데이터 분석', certs: ['ADsP', 'SQLD', '빅데이터분석기사'] },
+  { key: 'office', label: '사무·회계·행정', certs: ['컴퓨터활용능력 1급', '전산회계 1급', 'ITQ 한글·엑셀'] },
+  { key: 'design', label: '디자인·콘텐츠', certs: ['GTQ 포토샵', '컴퓨터그래픽스운용기능사', '웹디자인기능사'] },
+  { key: 'electric', label: '전기·전자·기계', certs: ['전기기능사', '전자기능사', '기계설계산업기사'] },
+  { key: 'architecture', label: '건축·인테리어', certs: ['실내건축기능사', '컴퓨터활용능력 1급'] },
+  { key: 'social', label: '사회복지·보육', certs: ['사회복지사 2급', '보육교사 2급'] },
+  { key: 'health', label: '간호·보건', certs: ['간호조무사', '응급처치 교육 이수'] },
+  { key: 'tourism', label: '관광·조리·외식', certs: ['조리기능사', '관광통역안내사', 'TOEIC 등 어학 성적'] },
+  { key: 'public', label: '공무원·공기업', certs: ['한국사능력검정시험', '컴퓨터활용능력 1급', 'TOEIC 등 어학 성적'] },
+  { key: 'business', label: '경영·마케팅', certs: ['전산회계 1급', 'ADsP', 'TOEIC 등 어학 성적'] },
+]
+const CERT_STATUS: Record<CertStatus, { label: string; cls: string }> = {
+  planned: { label: '준비 예정', cls: 'bg-surface text-ink' },
+  studying: { label: '준비 중', cls: 'bg-brand/15 text-brand' },
+  passed: { label: '취득', cls: 'bg-ok/15 text-ok' },
+}
+const PORTFOLIO_CATS = ['프로젝트', '공모전', '대외활동', '수상', '자격증', '기타']
+const nextCert = (s: CertStatus): CertStatus => (s === 'planned' ? 'studying' : s === 'studying' ? 'passed' : 'planned')
+const isHttpUrl = (s: string) => /^https?:\/\/\S+$/i.test(s)
+
+type CertStatus = 'planned' | 'studying' | 'passed'
+type CareerGoal = { id: string; title: string; field: string; isMain: boolean; memo: string }
+type Cert = { id: string; goalId: string; name: string; status: CertStatus; targetDate: string }
+type Portfolio = { id: string; title: string; category: string; date: string; description: string; link: string }
+type GrowthRec = { id: string; term: string; title: string; content: string }
+type CareerData = { goals: CareerGoal[]; certs: Cert[]; portfolio: Portfolio[]; growth: GrowthRec[] }
+type CareerAct = (fn: () => Promise<unknown>) => Promise<void>
+
+async function loadCareer(sb: SupabaseClient): Promise<CareerData> {
+  const [g, c, p, r] = await Promise.all([
+    sb.from('career_goals').select('id, title, field, is_main, memo').order('created_at'),
+    sb.from('certificates').select('id, career_goal_id, name, status, target_date').order('created_at'),
+    sb.from('portfolio_items').select('id, title, category, item_date, description, link').order('item_date', { ascending: false, nullsFirst: false }),
+    sb.from('growth_records').select('id, term, title, content').order('term', { ascending: false }),
+  ])
+  check(g.error); check(c.error); check(p.error); check(r.error)
+  return {
+    goals: ((g.data ?? []) as Row[]).map((x): CareerGoal => ({ id: x.id, title: x.title, field: x.field ?? '', isMain: x.is_main, memo: x.memo ?? '' })),
+    certs: ((c.data ?? []) as Row[]).map((x): Cert => ({ id: x.id, goalId: x.career_goal_id ?? '', name: x.name, status: x.status, targetDate: x.target_date ?? '' })),
+    portfolio: ((p.data ?? []) as Row[]).map((x): Portfolio => ({
+      id: x.id, title: x.title, category: x.category, date: x.item_date ?? '', description: x.description ?? '', link: x.link ?? '',
+    })),
+    growth: ((r.data ?? []) as Row[]).map((x): GrowthRec => ({ id: x.id, term: x.term, title: x.title, content: x.content ?? '' })),
+  }
+}
+
+function CareerPage() {
+  const { user } = useAuth()
+  if (!supabase) {
+    return (
+      <>
+        <h1 className="text-2xl font-bold">진로 및 성장 관리</h1>
+        <p className="mt-4 text-sm opacity-70">진로 기록은 Supabase에 연결된 상태에서만 저장됩니다. 로컬 모드에서는 사용할 수 없습니다.</p>
+      </>
+    )
+  }
+  if (!user) return null
+  return <CareerView sb={supabase} meId={user.id} />
+}
+
+function CareerView({ sb, meId }: { sb: SupabaseClient; meId: string }) {
+  const [data, setData] = useState<CareerData>({ goals: [], certs: [], portfolio: [], growth: [] })
+  const [ready, setReady] = useState(false)
+
+  const refresh = useCallback(async () => {
+    try { setData(await loadCareer(sb)) } catch (e) { alert(`불러오지 못했습니다.\n${(e as Error).message}`) }
+    setReady(true)
+  }, [sb])
+  useEffect(() => { refresh() }, [refresh])
+
+  const act: CareerAct = async (fn) => {
+    try { await fn(); await refresh() } catch (e) { alert((e as Error).message) }
+  }
+
+  if (!ready) return <p className="text-sm opacity-70">불러오는 중…</p>
+
+  const main = data.goals.find((g) => g.isMain)
+  const field = CAREER_FIELDS.find((f) => f.key === main?.field)
+  const passed = data.certs.filter((c) => c.status === 'passed').length
+
+  return (
+    <>
+      <h1 className="text-2xl font-bold">진로 및 성장 관리</h1>
+      <p className="mt-1 text-sm opacity-70">진로를 정하면 필요한 자격증을 확인하고, 포트폴리오와 학기별 성장을 함께 쌓아 보세요.</p>
+
+      <GoalSection sb={sb} act={act} goals={data.goals} />
+
+      <div className="mt-5 grid gap-5 lg:grid-cols-2">
+        <CertSection sb={sb} act={act} main={main} field={field} certs={data.certs} passed={passed} />
+        <PortfolioSection sb={sb} act={act} items={data.portfolio} />
+      </div>
+
+      <GrowthSection sb={sb} act={act} records={data.growth} meId={meId} />
+    </>
+  )
+}
+
+function GoalSection({ sb, act, goals }: { sb: SupabaseClient; act: CareerAct; goals: CareerGoal[] }) {
+  const [title, setTitle] = useState('')
+  const [field, setField] = useState('')
+  const [memo, setMemo] = useState('')
+  const [err, setErr] = useState('')
+
+  const add = (e: FormEvent) => {
+    e.preventDefault()
+    const name = title.trim() || CAREER_FIELDS.find((f) => f.key === field)?.label || ''
+    if (!name) { setErr('진로 이름을 입력하거나 분야를 골라 주세요.'); return }
+    setErr('')
+    act(async () => {
+      check((await sb.from('career_goals').insert({
+        title: name, field: field || null, memo: memo.trim() || null, is_main: goals.length === 0,
+      })).error)
+      setTitle(''); setField(''); setMemo('')
+    })
+  }
+  const setMain = (g: CareerGoal) => act(async () => {
+    check((await sb.from('career_goals').update({ is_main: false }).eq('is_main', true)).error)
+    check((await sb.from('career_goals').update({ is_main: true }).eq('id', g.id)).error)
+  })
+  const remove = (g: CareerGoal) => {
+    if (!confirm(`'${g.title}' 진로를 삭제할까요? 연결된 자격증은 목록에 남습니다.`)) return
+    act(async () => { check((await sb.from('career_goals').delete().eq('id', g.id)).error) })
+  }
+
+  return (
+    <section className={`mt-5 ${card}`}>
+      <h2 className="font-bold">① 진로 목표 설정</h2>
+      <form onSubmit={add} noValidate className="mt-3 grid gap-2 text-sm sm:grid-cols-2 md:grid-cols-[1fr_12rem_1fr_auto] md:items-end">
+        <label><span className="mb-1 block font-medium">진로 이름</span>
+          <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="예: 웹 프론트엔드 개발자" className={inputCls} /></label>
+        <label><span className="mb-1 block font-medium">분야</span>
+          <select value={field} onChange={(e) => setField(e.target.value)} className={inputCls}>
+            <option value="">선택 안 함</option>
+            {CAREER_FIELDS.map((f) => <option key={f.key} value={f.key}>{f.label}</option>)}
+          </select></label>
+        <label><span className="mb-1 block font-medium">메모 (선택)</span>
+          <input value={memo} onChange={(e) => setMemo(e.target.value)} className={inputCls} /></label>
+        <button type="submit" className="rounded-lg bg-brand px-4 py-2 font-semibold text-white">진로 추가</button>
+      </form>
+      {err && <p role="alert" className="mt-2 text-sm text-danger">{err}</p>}
+      <p className="mt-2 text-xs opacity-60">분야를 고르면 ② 자격증 준비에 그 분야에서 필요한 자격증이 추천됩니다. 메인 진로는 하나만 정할 수 있습니다.</p>
+
+      {goals.length === 0 ? (
+        <p className="mt-4 text-sm opacity-70">아직 정한 진로가 없습니다. 원하는 진로를 적어 보세요.</p>
+      ) : (
+        <ul className="mt-4 divide-y divide-ink/10 text-sm">
+          {goals.map((g) => (
+            <li key={g.id} className="flex flex-wrap items-center gap-3 py-2.5">
+              {g.isMain ? <span className="rounded bg-brand/15 px-1.5 py-0.5 text-xs font-semibold text-brand">메인 진로</span>
+                : <button type="button" onClick={() => setMain(g)} className="rounded border border-ink/15 px-1.5 py-0.5 text-xs hover:border-brand">메인으로 지정</button>}
+              <b>{g.title}</b>
+              {g.field && <span className="opacity-70">· {CAREER_FIELDS.find((f) => f.key === g.field)?.label}</span>}
+              {g.memo && <span className="min-w-0 truncate opacity-60">· {g.memo}</span>}
+              <span className="flex-1" />
+              <button type="button" onClick={() => remove(g)} className="text-danger hover:underline">삭제</button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  )
+}
+
+function CertSection({ sb, act, main, field, certs, passed }: {
+  sb: SupabaseClient; act: CareerAct; main?: CareerGoal; field?: typeof CAREER_FIELDS[number]; certs: Cert[]; passed: number
+}) {
+  const [name, setName] = useState('')
+  const [target, setTarget] = useState('')
+  const [err, setErr] = useState('')
+
+  const addCert = (n: string, goalId: string | null, date: string) => act(async () => {
+    check((await sb.from('certificates').insert({ name: n, status: 'planned', target_date: date || null, career_goal_id: goalId })).error)
+  })
+  const addManual = (e: FormEvent) => {
+    e.preventDefault()
+    if (!name.trim()) { setErr('자격증 이름을 입력해 주세요.'); return }
+    setErr('')
+    addCert(name.trim(), main?.id ?? null, target).then(() => { setName(''); setTarget('') })
+  }
+  const setStatus = (c: Cert) => act(async () => { check((await sb.from('certificates').update({ status: nextCert(c.status) }).eq('id', c.id)).error) })
+  const setDate = (c: Cert, date: string) => act(async () => { check((await sb.from('certificates').update({ target_date: date || null }).eq('id', c.id)).error) })
+  const remove = (c: Cert) => act(async () => { check((await sb.from('certificates').delete().eq('id', c.id)).error) })
+
+  const owned = new Set(certs.map((c) => c.name))
+
+  return (
+    <section className={card}>
+      <h2 className="font-bold">② 자격증 준비</h2>
+
+      <div className="mt-3 rounded-xl bg-surface p-3 text-sm">
+        <p className="font-semibold">
+          {main ? `${main.title}에 필요한 자격증` : '추천 자격증'}
+        </p>
+        {!main ? (
+          <p className="mt-1 opacity-70">① 에서 메인 진로를 정하면 필요한 자격증이 여기에 나타납니다.</p>
+        ) : !field ? (
+          <p className="mt-1 opacity-70">진로에 분야가 없어서 추천할 수 없습니다. 분야를 고른 진로를 메인으로 정해 보세요.</p>
+        ) : (
+          <ul className="mt-2 space-y-1.5">
+            {field.certs.map((n) => (
+              <li key={n} className="flex items-center gap-2">
+                <span className="flex-1">{n}</span>
+                {owned.has(n) ? (
+                  <span className="text-xs opacity-60">담김</span>
+                ) : (
+                  <button type="button" onClick={() => addCert(n, main.id, '')} className="rounded border border-ink/15 px-2 py-0.5 text-xs hover:border-brand">준비 목록에 담기</button>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      <form onSubmit={addManual} noValidate className="mt-4 flex flex-wrap items-end gap-2 text-sm">
+        <label className="min-w-40 flex-1"><span className="mb-1 block font-medium">직접 추가</span>
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="예: 토익 800점" className={inputCls} /></label>
+        <label><span className="mb-1 block font-medium">목표일</span>
+          <input type="date" value={target} onChange={(e) => setTarget(e.target.value)} className={inputCls} /></label>
+        <button type="submit" className="rounded-lg border border-ink/15 px-3 py-2 font-semibold hover:border-brand">추가</button>
+      </form>
+      {err && <p role="alert" className="mt-2 text-sm text-danger">{err}</p>}
+
+      <p className="mt-4 text-sm">취득 <b className="tabular-nums">{passed}</b> / 전체 <b className="tabular-nums">{certs.length}</b></p>
+      {certs.length === 0 ? (
+        <p className="mt-2 text-sm opacity-70">준비 중인 자격증이 없습니다.</p>
+      ) : (
+        <ul className="mt-2 divide-y divide-ink/10 text-sm">
+          {certs.map((c) => (
+            <li key={c.id} className="flex flex-wrap items-center gap-3 py-2.5">
+              <button type="button" onClick={() => setStatus(c)} className={`rounded px-2 py-0.5 text-xs font-semibold ${CERT_STATUS[c.status].cls}`}>
+                {CERT_STATUS[c.status].label}
+              </button>
+              <span className={`min-w-0 flex-1 truncate ${c.status === 'passed' ? 'line-through opacity-60' : ''}`}>{c.name}</span>
+              <input type="date" value={c.targetDate} onChange={(e) => setDate(c, e.target.value)}
+                className="rounded border border-ink/15 bg-bg px-1 py-0.5 text-xs" aria-label="목표일" />
+              <button type="button" onClick={() => remove(c)} className="text-danger hover:underline">삭제</button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="mt-3 text-xs opacity-60">상태 버튼을 누르면 준비 예정 → 준비 중 → 취득 순으로 바뀝니다.</p>
+    </section>
+  )
+}
+
+function PortfolioSection({ sb, act, items }: { sb: SupabaseClient; act: CareerAct; items: Portfolio[] }) {
+  const [title, setTitle] = useState('')
+  const [category, setCategory] = useState(PORTFOLIO_CATS[0])
+  const [date, setDate] = useState('')
+  const [desc, setDesc] = useState('')
+  const [link, setLink] = useState('')
+  const [err, setErr] = useState('')
+
+  const add = (e: FormEvent) => {
+    e.preventDefault()
+    if (!title.trim()) { setErr('제목을 입력해 주세요.'); return }
+    if (link.trim() && !isHttpUrl(link.trim())) { setErr('링크는 http:// 또는 https://로 시작해야 합니다.'); return }
+    setErr('')
+    act(async () => {
+      check((await sb.from('portfolio_items').insert({
+        title: title.trim(), category, item_date: date || null, description: desc.trim() || null, link: link.trim() || null,
+      })).error)
+      setTitle(''); setDesc(''); setLink(''); setDate('')
+    })
+  }
+  const remove = (p: Portfolio) => {
+    if (!confirm(`'${p.title}' 항목을 삭제할까요?`)) return
+    act(async () => { check((await sb.from('portfolio_items').delete().eq('id', p.id)).error) })
+  }
+
+  return (
+    <section className={card}>
+      <h2 className="font-bold">③ 포트폴리오 관리</h2>
+      <form onSubmit={add} noValidate className="mt-3 grid gap-2 text-sm sm:grid-cols-2">
+        <label className="sm:col-span-2"><span className="mb-1 block font-medium">제목</span>
+          <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="예: 학과 축제 웹사이트 제작" className={inputCls} /></label>
+        <label><span className="mb-1 block font-medium">분류</span>
+          <select value={category} onChange={(e) => setCategory(e.target.value)} className={inputCls}>
+            {PORTFOLIO_CATS.map((c) => <option key={c} value={c}>{c}</option>)}
+          </select></label>
+        <label><span className="mb-1 block font-medium">날짜</span>
+          <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={inputCls} /></label>
+        <label className="sm:col-span-2"><span className="mb-1 block font-medium">설명 (선택)</span>
+          <input value={desc} onChange={(e) => setDesc(e.target.value)} className={inputCls} /></label>
+        <label className="sm:col-span-2"><span className="mb-1 block font-medium">링크 (선택)</span>
+          <input value={link} onChange={(e) => setLink(e.target.value)} placeholder="https://" className={inputCls} /></label>
+        <button type="submit" className="rounded-lg bg-brand py-2 font-semibold text-white sm:col-span-2">포트폴리오 추가</button>
+      </form>
+      {err && <p role="alert" className="mt-2 text-sm text-danger">{err}</p>}
+
+      {items.length > 0 && (
+        <ul className="mt-3 flex flex-wrap gap-2 text-xs">
+          {PORTFOLIO_CATS.map((c) => {
+            const n = items.filter((i) => i.category === c).length
+            return n ? <li key={c} className="rounded-full bg-surface px-2.5 py-1">{c} {n}</li> : null
+          })}
+        </ul>
+      )}
+      {items.length === 0 ? (
+        <p className="mt-4 text-sm opacity-70">아직 포트폴리오 항목이 없습니다. 프로젝트, 공모전, 대외활동을 기록해 보세요.</p>
+      ) : (
+        <ul className="mt-3 divide-y divide-ink/10 text-sm">
+          {items.map((p) => (
+            <li key={p.id} className="py-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded bg-ink/10 px-1.5 py-0.5 text-xs">{p.category}</span>
+                <b className="min-w-0 truncate">{p.title}</b>
+                <span className="text-xs opacity-60 tabular-nums">{p.date}</span>
+                <span className="flex-1" />
+                <button type="button" onClick={() => remove(p)} className="text-danger hover:underline">삭제</button>
+              </div>
+              {p.description && <p className="mt-1 opacity-80">{p.description}</p>}
+              {p.link && <a href={p.link} target="_blank" rel="noopener noreferrer" className="mt-1 block truncate text-xs text-brand hover:underline">{p.link}</a>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  )
+}
+
+function GrowthSection({ sb, act, records }: { sb: SupabaseClient; act: CareerAct; records: GrowthRec[]; meId: string }) {
+  const [term, setTerm] = useState('')
+  const [title, setTitle] = useState('')
+  const [content, setContent] = useState('')
+  const [err, setErr] = useState('')
+
+  const add = (e: FormEvent) => {
+    e.preventDefault()
+    if (!TERM_RE.test(term)) { setErr('학기는 2026-1 형식으로 입력해 주세요.'); return }
+    if (!title.trim()) { setErr('이번 학기 성장 한 줄 제목을 입력해 주세요.'); return }
+    setErr('')
+    act(async () => {
+      check((await sb.from('growth_records').insert({ term, title: title.trim(), content: content.trim() || null })).error)
+      setTitle(''); setContent('')
+    })
+  }
+  const remove = (r: GrowthRec) => {
+    if (!confirm(`'${r.title}' 기록을 삭제할까요?`)) return
+    act(async () => { check((await sb.from('growth_records').delete().eq('id', r.id)).error) })
+  }
+
+  const terms = Array.from(new Set(records.map((r) => r.term)))
+
+  return (
+    <section className={`mt-5 ${card}`}>
+      <h2 className="font-bold">④ 학기별 성장 기록</h2>
+      <form onSubmit={add} noValidate className="mt-3 grid gap-2 text-sm sm:grid-cols-[9rem_1fr] md:grid-cols-[9rem_1fr_1.4fr_auto] md:items-end">
+        <label><span className="mb-1 block font-medium">학기</span>
+          <input value={term} onChange={(e) => setTerm(e.target.value)} placeholder="2026-1" className={inputCls} /></label>
+        <label><span className="mb-1 block font-medium">한 줄 제목</span>
+          <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="예: 프로그래밍 기초 A+, 첫 공모전 참가" className={inputCls} /></label>
+        <label><span className="mb-1 block font-medium">내용 (선택)</span>
+          <input value={content} onChange={(e) => setContent(e.target.value)} placeholder="배운 점, 아쉬웠던 점, 다음 목표" className={inputCls} /></label>
+        <button type="submit" className="rounded-lg bg-brand px-4 py-2 font-semibold text-white">기록</button>
+      </form>
+      {err && <p role="alert" className="mt-2 text-sm text-danger">{err}</p>}
+
+      {records.length === 0 ? (
+        <p className="mt-4 text-sm opacity-70">아직 기록이 없습니다. 학기가 끝날 때마다 한 줄씩 남겨 보세요.</p>
+      ) : (
+        <div className="mt-4 space-y-4">
+          {terms.map((t) => (
+            <div key={t}>
+              <h3 className="text-sm font-bold text-brand">{termLabel(t)}</h3>
+              <ul className="mt-2 divide-y divide-ink/10 text-sm">
+                {records.filter((r) => r.term === t).map((r) => (
+                  <li key={r.id} className="flex items-start gap-3 py-2.5">
+                    <div className="min-w-0 flex-1">
+                      <p className="font-medium">{r.title}</p>
+                      {r.content && <p className="mt-0.5 whitespace-pre-wrap opacity-80">{r.content}</p>}
+                    </div>
+                    <button type="button" onClick={() => remove(r)} className="shrink-0 text-danger hover:underline">삭제</button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  )
+}
+
 /* ================= 앱 ================= */
 
 function Shell() {
@@ -3019,7 +3408,7 @@ function App() {
               path === '/campus' ? <CampusPage /> :
               path === '/timetable' ? <TimetablePage /> :
               path === '/calendar' ? <CalendarPage /> :
-              path === '/notifications' ? <NotificationsPage /> : path === '/focus' ? <FocusPage /> : path === '/analytics' ? <AnalyticsPage /> : path === '/projects' ? <ProjectsPage /> : path === '/files' ? <FilesPage /> : path === '/expenses' ? <ExpensesPage /> :
+              path === '/notifications' ? <NotificationsPage /> : path === '/focus' ? <FocusPage /> : path === '/analytics' ? <AnalyticsPage /> : path === '/projects' ? <ProjectsPage /> : path === '/files' ? <FilesPage /> : path === '/expenses' ? <ExpensesPage /> : path === '/career' ? <CareerPage /> :
               path === '/assignments' ? <AssignmentsPage /> :
               <><h1 className="text-2xl font-bold">{name}</h1><p className="mt-2">{stage}단계에서 구현합니다.</p></>
             } />
