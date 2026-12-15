@@ -1,8 +1,9 @@
-import { StrictMode, createContext, useContext, useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { StrictMode, createContext, useCallback, useContext, useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { BrowserRouter, Link, Navigate, NavLink, Outlet, Route, Routes, useLocation } from 'react-router-dom'
-import { auth, checkPassword, isEmail, PASSWORD_MIN, type AuthUser } from './lib/supabase'
-import { formatDate } from './lib/date'
+import type { SupabaseClient } from '@supabase/supabase-js'
+import { auth, checkPassword, isEmail, PASSWORD_MIN, supabase, type AuthUser } from './lib/supabase'
+import { formatDate, todayKey } from './lib/date'
 import './index.css'
 
 const menus: [path: string, name: string, stage: number][] = [
@@ -10,6 +11,16 @@ const menus: [path: string, name: string, stage: number][] = [
   ['/projects', '팀 프로젝트', 10], ['/focus', '집중', 8], ['/campus', '캠퍼스', 11], ['/expenses', '생활비', 9],
   ['/files', '자료 보관함', 9], ['/analytics', '학업 분석', 8], ['/notifications', '알림', 11], ['/settings', '설정', 3],
 ]
+
+/* ================= 도메인 타입 ================= */
+
+type EventType = 'holiday' | 'makeup' | 'exam' | 'etc' | 'assignment'
+type CalEvent = { id: string; date: string; type: EventType; title: string; memo?: string }
+type AsgStatus = 'todo' | 'doing' | 'done'
+type Assignment = { id: string; title: string; subject: string; due: string; status: AsgStatus; progress: number; memo?: string }
+type TimetableSel = { dept: string; grade: string; semester: string }
+type Course = { name: string; day: number; start: number; end: number; room?: string }
+type Snapshot = { timetable: TimetableSel; events: CalEvent[]; assignments: Assignment[] }
 
 /* ================= 로그인 상태 ================= */
 
@@ -49,6 +60,172 @@ function GuestOnly() {
     return <Navigate to={from && from.startsWith('/') ? from : '/'} replace />
   }
   return <Outlet />
+}
+
+/* ================= 데이터 계층: Supabase (연결 시) 또는 이 브라우저 (로컬 모드) ================= */
+
+const DEFAULT_TT: TimetableSel = { dept: '', grade: '1', semester: '1' }
+const EMPTY: Snapshot = { timetable: DEFAULT_TT, events: [], assignments: [] }
+
+type Repo = {
+  load(userId: string): Promise<Snapshot>
+  saveTimetable(userId: string, t: TimetableSel): Promise<void>
+  addEvent(userId: string, e: Omit<CalEvent, 'id'>): Promise<void>
+  updateEvent(e: CalEvent): Promise<void>
+  removeEvent(id: string): Promise<void>
+  addAssignment(userId: string, a: Omit<Assignment, 'id'>): Promise<void>
+  updateAssignment(a: Assignment): Promise<void>
+  removeAssignment(id: string): Promise<void>
+}
+
+type Row = Record<string, any>
+const check = (error: { message: string } | null) => { if (error) throw new Error(error.message) }
+/** 시각(ISO)을 한국 날짜 문자열 YYYY-MM-DD로 */
+const kstDate = (iso: string) => todayKey(new Date(iso))
+const dayStart = (day: string) => `${day}T00:00:00+09:00`
+/** 과제 마감은 그날 23:59(한국 시간)로 저장한다 */
+const asgRow = (a: Omit<Assignment, 'id'>) => ({
+  title: a.title,
+  subject_name: a.subject,
+  due_at: `${a.due}T23:59:00+09:00`,
+  status: a.status,
+  progress: a.status === 'done' ? 100 : a.progress,
+  memo: a.memo ?? null,
+})
+
+function supabaseRepo(sb: SupabaseClient): Repo {
+  return {
+    async load(userId) {
+      const [p, ev, asg] = await Promise.all([
+        sb.from('profiles').select('department, grade, semester').eq('id', userId).maybeSingle(),
+        sb.from('events').select('id, title, memo, kind, day').order('day'),
+        sb.from('assignments').select('id, title, subject_name, due_at, status, progress, memo').order('due_at'),
+      ])
+      check(p.error); check(ev.error); check(asg.error)
+      const prof: Row = p.data ?? {}
+      return {
+        timetable: { dept: prof.department ?? '', grade: String(prof.grade ?? 1), semester: String(prof.semester ?? 1) },
+        events: ((ev.data ?? []) as Row[]).map((r) => ({ id: r.id, title: r.title, memo: r.memo ?? undefined, type: r.kind as EventType, date: r.day })),
+        assignments: ((asg.data ?? []) as Row[]).map((r) => ({
+          id: r.id, title: r.title, subject: r.subject_name ?? '', due: kstDate(r.due_at),
+          status: r.status as AsgStatus, progress: r.progress, memo: r.memo ?? undefined,
+        })),
+      }
+    },
+    async saveTimetable(userId, t) {
+      const r = await sb.from('profiles').update({ department: t.dept, grade: Number(t.grade), semester: Number(t.semester) }).eq('id', userId)
+      check(r.error)
+    },
+    async addEvent(_userId, e) {
+      const r = await sb.from('events').insert({ title: e.title, memo: e.memo ?? null, kind: e.type, day: e.date, starts_at: dayStart(e.date), ends_at: dayStart(e.date) })
+      check(r.error)
+    },
+    async updateEvent(e) {
+      const r = await sb.from('events').update({ title: e.title, memo: e.memo ?? null, kind: e.type, day: e.date, starts_at: dayStart(e.date), ends_at: dayStart(e.date) }).eq('id', e.id)
+      check(r.error)
+    },
+    async removeEvent(id) {
+      check((await sb.from('events').delete().eq('id', id)).error)
+    },
+    async addAssignment(_userId, a) {
+      check((await sb.from('assignments').insert(asgRow(a))).error)
+    },
+    async updateAssignment(a) {
+      check((await sb.from('assignments').update(asgRow(a)).eq('id', a.id)).error)
+    },
+    async removeAssignment(id) {
+      check((await sb.from('assignments').delete().eq('id', id)).error)
+    },
+  }
+}
+
+const readJSON = <T,>(key: string, fallback: T): T => {
+  try { return JSON.parse(localStorage.getItem(key) ?? 'null') ?? fallback } catch { return fallback }
+}
+const writeJSON = (key: string, value: unknown) => localStorage.setItem(key, JSON.stringify(value))
+
+/** Supabase 키가 없을 때: 이 브라우저의 localStorage에 저장 */
+const localRepo: Repo = {
+  async load() {
+    return {
+      timetable: { ...DEFAULT_TT, ...readJSON<Partial<TimetableSel>>('cf.timetable', {}) },
+      events: readJSON<CalEvent[]>('cf.calendar', []),
+      assignments: readJSON<Assignment[]>('cf.assignments', []),
+    }
+  },
+  async saveTimetable(_u, t) { writeJSON('cf.timetable', t) },
+  async addEvent(_u, e) { writeJSON('cf.calendar', [...readJSON<CalEvent[]>('cf.calendar', []), { ...e, id: crypto.randomUUID() }]) },
+  async updateEvent(e) { writeJSON('cf.calendar', readJSON<CalEvent[]>('cf.calendar', []).map((x) => (x.id === e.id ? e : x))) },
+  async removeEvent(id) { writeJSON('cf.calendar', readJSON<CalEvent[]>('cf.calendar', []).filter((x) => x.id !== id)) },
+  async addAssignment(_u, a) { writeJSON('cf.assignments', [...readJSON<Assignment[]>('cf.assignments', []), { ...a, id: crypto.randomUUID() }]) },
+  async updateAssignment(a) { writeJSON('cf.assignments', readJSON<Assignment[]>('cf.assignments', []).map((x) => (x.id === a.id ? a : x))) },
+  async removeAssignment(id) { writeJSON('cf.assignments', readJSON<Assignment[]>('cf.assignments', []).filter((x) => x.id !== id)) },
+}
+
+const repo: Repo = supabase ? supabaseRepo(supabase) : localRepo
+
+type DataApi = Snapshot & {
+  ready: boolean
+  readIds: string[]
+  markRead: (ids: string[]) => void
+  saveTimetable: (t: TimetableSel) => Promise<void>
+  addEvent: (e: Omit<CalEvent, 'id'>) => Promise<void>
+  updateEvent: (e: CalEvent) => Promise<void>
+  removeEvent: (id: string) => Promise<void>
+  addAssignment: (a: Omit<Assignment, 'id'>) => Promise<void>
+  updateAssignment: (a: Assignment) => Promise<void>
+  removeAssignment: (id: string) => Promise<void>
+}
+const DataContext = createContext<DataApi | null>(null)
+const useData = () => {
+  const ctx = useContext(DataContext)
+  if (!ctx) throw new Error('useData는 DataProvider 안에서만 사용할 수 있습니다.')
+  return ctx
+}
+
+function DataProvider({ children }: { children: ReactNode }) {
+  const { user } = useAuth()
+  const userId = user?.id
+  const [snap, setSnap] = useState<Snapshot>(EMPTY)
+  const [ready, setReady] = useState(false)
+  const [readIds, setReadIds] = useState<string[]>(() => readJSON<string[]>('cf.notif.read', []))
+  useEffect(() => { writeJSON('cf.notif.read', readIds) }, [readIds])
+
+  const refresh = useCallback(async () => {
+    if (!userId) return
+    try { setSnap(await repo.load(userId)) }
+    catch (e) { alert(`데이터를 불러오지 못했습니다.\n${(e as Error).message}`) }
+  }, [userId])
+
+  useEffect(() => {
+    if (!userId) { setSnap(EMPTY); setReady(true); return }
+    let alive = true
+    setReady(false)
+    refresh().finally(() => { if (alive) setReady(true) })
+    return () => { alive = false }
+  }, [userId, refresh])
+
+  /** 저장 후 서버 상태를 다시 읽어 화면과 맞춘다 */
+  const write = async (fn: () => Promise<void>) => {
+    try { await fn(); await refresh() }
+    catch (e) { alert(`저장하지 못했습니다.\n${(e as Error).message}`) }
+  }
+  const uid = userId ?? ''
+
+  const api: DataApi = {
+    ...snap,
+    ready,
+    readIds,
+    markRead: (ids) => setReadIds((prev) => Array.from(new Set([...prev, ...ids]))),
+    saveTimetable: (t) => { setSnap((s) => ({ ...s, timetable: t })); return write(() => repo.saveTimetable(uid, t)) },
+    addEvent: (e) => write(() => repo.addEvent(uid, e)),
+    updateEvent: (e) => write(() => repo.updateEvent(e)),
+    removeEvent: (id) => write(() => repo.removeEvent(id)),
+    addAssignment: (a) => write(() => repo.addAssignment(uid, a)),
+    updateAssignment: (a) => write(() => repo.updateAssignment(a)),
+    removeAssignment: (id) => write(() => repo.removeAssignment(id)),
+  }
+  return <DataContext.Provider value={api}>{children}</DataContext.Provider>
 }
 
 /* ================= 인증 화면 공통 ================= */
@@ -98,6 +275,8 @@ const Submit = ({ busy, children }: { busy: boolean; children: string }) => (
   </button>
 )
 const linkCls = 'font-medium text-brand hover:underline'
+const inputCls = 'w-full rounded-lg border border-ink/15 bg-bg px-3 py-2 text-sm outline-none focus:border-brand'
+const card = 'rounded-[14px] border border-ink/10 bg-bg p-5'
 
 /** 제출 중 상태와 오류 메시지를 함께 관리 */
 function useSubmit() {
@@ -112,7 +291,7 @@ function useSubmit() {
   return { busy, error, setError, run }
 }
 
-/* ================= 로그인 ================= */
+/* ================= 로그인 · 회원가입 · 비밀번호 재설정 ================= */
 
 function LoginPage() {
   const [email, setEmail] = useState('')
@@ -125,7 +304,6 @@ function LoginPage() {
       if (!isEmail(email)) return '이메일 형식을 확인해 주세요.'
       const r = await auth.signIn(email.trim(), password)
       if (!r.ok) return r.message
-      // 성공하면 GuestOnly가 원래 가려던 화면으로 보낸다
     })
   }
 
@@ -141,8 +319,6 @@ function LoginPage() {
     </AuthLayout>
   )
 }
-
-/* ================= 회원가입 ================= */
 
 function SignupPage() {
   const [name, setName] = useState('')
@@ -187,8 +363,6 @@ function SignupPage() {
     </AuthLayout>
   )
 }
-
-/* ================= 비밀번호 재설정 ================= */
 
 function ResetPasswordPage() {
   // 메일의 재설정 링크로 들어오면 Supabase가 임시 로그인 상태를 만든다 → 새 비밀번호 입력
@@ -297,7 +471,7 @@ function SettingsPage() {
   return (
     <>
       <h1 className="text-2xl font-bold">설정</h1>
-      <section className="mt-6 max-w-md rounded-[14px] border border-ink/10 p-5">
+      <section className={`mt-6 max-w-md ${card}`}>
         <h2 className="font-semibold">계정</h2>
         <dl className="mt-3 grid grid-cols-[5rem_1fr] gap-y-1 text-sm">
           <dt className="opacity-60">이름</dt><dd>{user?.displayName || '-'}</dd>
@@ -339,7 +513,7 @@ function CampusPage() {
       <p className="mt-2 max-w-2xl text-sm opacity-80">
         교내 건물 위치를 한눈에 볼 수 있는 배치도입니다. 지도에 표시된 건물 이름을 보고 찾아가실 수 있습니다.
       </p>
-      <section className="mt-6 rounded-[14px] border border-ink/10 bg-bg p-4">
+      <section className={`mt-6 ${card} p-4`}>
         {/* 전체가 잘리지 않도록 너비에 맞춰 세로 비율을 그대로 유지 */}
         <img
           src={`${import.meta.env.BASE_URL}images/campus-map.webp`}
@@ -372,22 +546,15 @@ const HOUR_END = 18
 const ROW = '3rem'
 
 /** day: 1=월 … 5=금, start/end: 시각(시 단위, 예: 9.5 = 9시 30분) */
-type Course = { name: string; day: number; start: number; end: number; room?: string }
 /** 과목 목록. 키는 `학과|학년|학기`. 과목을 이 객체에 추가하면 화면에 나타납니다. */
 const COURSES: Record<string, Course[]> = {}
 
 const selectCls = 'rounded-lg border border-ink/15 bg-bg px-3 py-2 text-sm'
-type TimetableSel = { dept: string; grade: string; semester: string }
 
 function TimetablePage() {
-  const [sel, setSel] = useState<TimetableSel>(() => {
-    const base = { dept: '', grade: '1', semester: '1' }
-    try { return { ...base, ...JSON.parse(localStorage.getItem('cf.timetable') ?? '{}') } } catch { return base }
-  })
-  useEffect(() => { localStorage.setItem('cf.timetable', JSON.stringify(sel)) }, [sel])
-
+  const { timetable: sel, saveTimetable } = useData()
   const courses = sel.dept ? COURSES[`${sel.dept}|${sel.grade}|${sel.semester}`] ?? [] : []
-  const pick = (k: keyof TimetableSel) => (e: { target: { value: string } }) => setSel({ ...sel, [k]: e.target.value })
+  const pick = (k: keyof TimetableSel) => (e: { target: { value: string } }) => saveTimetable({ ...sel, [k]: e.target.value })
   const gridHeight = `calc(${HOUR_END - HOUR_START} * ${ROW})`
 
   return (
@@ -463,10 +630,6 @@ function TimetablePage() {
 
 /* ================= 캘린더 (학사 일정) ================= */
 
-type EventType = 'holiday' | 'makeup' | 'exam' | 'etc' | 'assignment'
-type CalEvent = { id: string; date: string; type: EventType; title: string; memo?: string }
-type EditTarget = { event?: CalEvent; date: string }
-
 const EVENT_TYPES: Record<EventType, { label: string; cls: string }> = {
   holiday: { label: '휴일', cls: 'bg-danger/15 text-danger' },
   makeup: { label: '보강', cls: 'bg-ok/15 text-ok' },
@@ -479,25 +642,19 @@ const FIXED_HOLIDAYS: Record<string, string> = {
   '01-01': '신정', '03-01': '삼일절', '05-05': '어린이날', '06-06': '현충일',
   '08-15': '광복절', '10-03': '개천절', '10-09': '한글날', '12-25': '성탄절',
 }
-const CAL_KEY = 'cf.calendar'
 const WEEK = ['일', '월', '화', '수', '목', '금', '토']
 const pad = (n: number) => String(n).padStart(2, '0')
 /** m은 0부터 시작하는 월 */
 const dateKey = (y: number, m: number, d: number) => `${y}-${pad(m + 1)}-${pad(d)}`
-const inputCls = 'w-full rounded-lg border border-ink/15 bg-bg px-3 py-2 text-sm outline-none focus:border-brand'
+type EditTarget = { event?: CalEvent; date: string }
 
 function CalendarPage() {
   const now = new Date()
+  const { events, addEvent, updateEvent, removeEvent } = useData()
   const [cursor, setCursor] = useState({ y: now.getFullYear(), m: now.getMonth() })
-  const [events, setEvents] = useState<CalEvent[]>(() => {
-    try { return JSON.parse(localStorage.getItem(CAL_KEY) ?? '[]') } catch { return [] }
-  })
-  useEffect(() => {
-    localStorage.setItem(CAL_KEY, JSON.stringify(events))
-    window.dispatchEvent(new Event('cf:notif'))
-  }, [events])
   const [picked, setPicked] = useState<string | null>(null)
   const [editing, setEditing] = useState<EditTarget | null>(null)
+  const today = todayKey(now)
 
   const move = (delta: number) => setCursor((c) => {
     const d = new Date(c.y, c.m + delta, 1)
@@ -512,15 +669,12 @@ function CalendarPage() {
 
   const eventsOn = (key: string) => events.filter((e) => e.date === key)
   const fixedOn = (key: string) => FIXED_HOLIDAYS[key.slice(5)]
-  const saveEvent = (ev: CalEvent) => {
-    setEvents((list) => list.some((e) => e.id === ev.id)
-      ? list.map((e) => (e.id === ev.id ? ev : e))
-      : [...list, ev])
-    setPicked(ev.date)
+  const save = async (data: Omit<CalEvent, 'id'>) => {
+    if (editing?.event) await updateEvent({ ...data, id: editing.event.id })
+    else await addEvent(data)
+    setPicked(data.date)
     setEditing(null)
   }
-  const removeEvent = (id: string) => setEvents((list) => list.filter((e) => e.id !== id))
-
   const pickedEvents = picked ? eventsOn(picked) : []
 
   return (
@@ -548,7 +702,7 @@ function CalendarPage() {
             const key = dateKey(cursor.y, cursor.m, d)
             const dayEvents = eventsOn(key)
             const fixed = fixedOn(key)
-            const isToday = key === dateKey(now.getFullYear(), now.getMonth(), now.getDate())
+            const isToday = key === today
             const isSunday = idx % 7 === 0
             return (
               <button key={idx} type="button" onClick={() => setPicked(key)}
@@ -568,7 +722,7 @@ function CalendarPage() {
         </div>
       </div>
 
-      <section className="mt-5 max-w-2xl rounded-[14px] border border-ink/10 bg-bg p-4">
+      <section className={`mt-5 max-w-2xl ${card} p-4`}>
         {picked ? (
           <>
             <div className="flex items-center justify-between">
@@ -579,7 +733,7 @@ function CalendarPage() {
             <ul className="mt-3 divide-y divide-ink/10 text-sm">
               {fixedOn(picked) && (
                 <li className="flex items-center gap-2 py-2">
-                  <span className="rounded px-1.5 py-0.5 text-xs bg-danger/15 text-danger">휴일</span>
+                  <span className="rounded bg-danger/15 px-1.5 py-0.5 text-xs text-danger">휴일</span>
                   <span>{fixedOn(picked)} (법정 공휴일)</span>
                 </li>
               )}
@@ -601,13 +755,13 @@ function CalendarPage() {
 
       {editing && (
         <EventForm key={editing.event?.id ?? `new-${editing.date}`} target={editing}
-          onSave={saveEvent} onCancel={() => setEditing(null)} />
+          onSave={save} onCancel={() => setEditing(null)} />
       )}
     </>
   )
 }
 
-function EventForm({ target, onSave, onCancel }: { target: EditTarget; onSave: (e: CalEvent) => void; onCancel: () => void }) {
+function EventForm({ target, onSave, onCancel }: { target: EditTarget; onSave: (e: Omit<CalEvent, 'id'>) => void; onCancel: () => void }) {
   const [date, setDate] = useState(target.date)
   const [type, setType] = useState<EventType>(target.event?.type ?? 'exam')
   const [title, setTitle] = useState(target.event?.title ?? '')
@@ -617,7 +771,7 @@ function EventForm({ target, onSave, onCancel }: { target: EditTarget; onSave: (
   const submit = (e: FormEvent) => {
     e.preventDefault()
     if (!title.trim()) { setError('일정 이름을 입력해 주세요.'); return }
-    onSave({ id: target.event?.id ?? crypto.randomUUID(), date, type, title: title.trim(), memo: memo.trim() || undefined })
+    onSave({ date, type, title: title.trim(), memo: memo.trim() || undefined })
   }
 
   return (
@@ -644,32 +798,276 @@ function EventForm({ target, onSave, onCancel }: { target: EditTarget; onSave: (
   )
 }
 
+/* ================= 알림 계산 (캘린더 일정 + 끝나지 않은 과제) ================= */
+
+/** 기준일로부터 며칠 남았는지 (0 = 오늘, 한국 날짜 기준) */
+const daysUntil = (key: string, base: Date) => {
+  const [y, m, d] = key.split('-').map(Number)
+  const [by, bm, bd] = todayKey(base).split('-').map(Number)
+  return Math.round((Date.UTC(y, m - 1, d) - Date.UTC(by, bm - 1, bd)) / 864e5)
+}
+const allNotifEvents = (events: CalEvent[], assignments: Assignment[]): CalEvent[] => [
+  ...events,
+  ...assignments
+    .filter((a) => a.status !== 'done')
+    .map((a) => ({ id: `asg-${a.id}`, date: a.due, type: 'assignment' as const, title: `${a.title}${a.subject ? ` (${a.subject})` : ''}` })),
+]
+/** 이번 달 오늘 이후(오늘 포함)의 일정, 휴일 제외, 남은 날짜 순 */
+const upcomingNotifs = (list: CalEvent[], now: Date) => {
+  const monthPrefix = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-`
+  return list
+    .filter((e) => e.type !== 'holiday' && e.date.startsWith(monthPrefix))
+    .map((e) => ({ e, left: daysUntil(e.date, now) }))
+    .filter((x) => x.left >= 0)
+    .sort((a, b) => a.left - b.left)
+}
+
+/* ================= 과제 ================= */
+
+const ASG_STATUS: Record<AsgStatus, { label: string; cls: string }> = {
+  todo: { label: '할 일', cls: 'bg-surface text-ink' },
+  doing: { label: '진행 중', cls: 'bg-brand/15 text-brand' },
+  done: { label: '완료', cls: 'bg-ok/15 text-ok' },
+}
+
+function AssignmentsPage() {
+  const now = new Date()
+  const today = todayKey(now)
+  const { assignments: items, addAssignment, updateAssignment, removeAssignment } = useData()
+  const [filter, setFilter] = useState<'all' | 'late' | AsgStatus>('all')
+  const [editing, setEditing] = useState<Assignment | 'new' | null>(null)
+
+  const isLate = (a: Assignment) => a.status !== 'done' && a.due < today
+  const counts = {
+    all: items.length,
+    late: items.filter(isLate).length,
+    todo: items.filter((a) => a.status === 'todo').length,
+    doing: items.filter((a) => a.status === 'doing').length,
+    done: items.filter((a) => a.status === 'done').length,
+  }
+  const shown = items
+    .filter((a) => (filter === 'all' ? true : filter === 'late' ? isLate(a) : a.status === filter))
+    .sort((a, b) => Number(a.status === 'done') - Number(b.status === 'done') || a.due.localeCompare(b.due))
+
+  const save = async (data: Omit<Assignment, 'id'>) => {
+    if (editing && editing !== 'new') await updateAssignment({ ...data, id: editing.id })
+    else await addAssignment(data)
+    setEditing(null)
+  }
+  const nextStatus = (a: Assignment) => {
+    const next: AsgStatus = a.status === 'todo' ? 'doing' : a.status === 'doing' ? 'done' : 'todo'
+    updateAssignment({ ...a, status: next, progress: next === 'done' ? 100 : next === 'todo' ? 0 : a.progress })
+  }
+
+  const chips: { key: 'all' | 'late' | AsgStatus; label: string }[] = [
+    { key: 'all', label: `전체 ${counts.all}` },
+    { key: 'late', label: `지연 ${counts.late}` },
+    { key: 'todo', label: `할 일 ${counts.todo}` },
+    { key: 'doing', label: `진행 중 ${counts.doing}` },
+    { key: 'done', label: `완료 ${counts.done}` },
+  ]
+
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl font-bold">과제</h1>
+        <button type="button" onClick={() => setEditing('new')}
+          className="rounded-lg bg-brand px-3 py-2 text-sm font-semibold text-white">과제 추가</button>
+      </div>
+
+      <div className="mt-4 flex flex-wrap gap-2">
+        {chips.map((c) => (
+          <button key={c.key} type="button" onClick={() => setFilter(c.key)}
+            className={`rounded-full border px-3 py-1 text-sm ${filter === c.key ? 'border-brand bg-brand/10 font-semibold text-brand' : 'border-ink/15'}`}>
+            {c.label}
+          </button>
+        ))}
+      </div>
+
+      {shown.length === 0 ? (
+        <p className="mt-6 rounded-[14px] border border-ink/10 bg-bg p-5 text-sm opacity-80">
+          {items.length === 0 ? '등록된 과제가 없습니다. 과제 추가를 눌러 마감일과 함께 등록해 보세요.' : '이 조건에 맞는 과제가 없습니다.'}
+        </p>
+      ) : (
+        <ul className="mt-5 max-w-3xl space-y-3">
+          {shown.map((a) => {
+            const late = isLate(a)
+            const left = daysUntil(a.due, now)
+            const dday = a.status === 'done' ? '완료' : late ? `D+${Math.abs(left)}` : left === 0 ? 'D-DAY' : `D-${left}`
+            const label = late ? { label: '지연', cls: 'bg-danger/15 text-danger' } : ASG_STATUS[a.status]
+            return (
+              <li key={a.id} className="flex gap-4 rounded-[14px] border border-ink/10 bg-bg p-4">
+                <span className={`flex h-12 w-16 shrink-0 items-center justify-center rounded-xl text-sm font-bold tabular-nums
+                  ${late ? 'bg-danger text-white' : a.status === 'done' ? 'bg-ok/15 text-ok' : 'bg-brand/15 text-brand'}`}>{dday}</span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <b className="truncate">{a.title}</b>
+                    <span className={`rounded px-1.5 py-0.5 text-xs ${label.cls}`}>{label.label}</span>
+                  </div>
+                  <p className="mt-0.5 text-xs opacity-60 tabular-nums">{a.subject ? `${a.subject} · ` : ''}마감 {a.due}</p>
+                  <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-surface">
+                    <div className="h-full bg-brand" style={{ width: `${a.progress}%` }} />
+                  </div>
+                  <p className="mt-1 text-xs opacity-60 tabular-nums">진행률 {a.progress}%</p>
+                  <div className="mt-2 flex gap-3 text-sm">
+                    <button type="button" onClick={() => nextStatus(a)} className="text-brand hover:underline">
+                      {a.status === 'todo' ? '진행 시작' : a.status === 'doing' ? '완료 처리' : '다시 할 일로'}
+                    </button>
+                    <button type="button" onClick={() => setEditing(a)} className="hover:underline">수정</button>
+                    <button type="button" onClick={() => removeAssignment(a.id)} className="text-danger hover:underline">삭제</button>
+                  </div>
+                </div>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+
+      {editing && (
+        <AssignmentForm key={editing === 'new' ? 'new' : editing.id} initial={editing === 'new' ? undefined : editing}
+          onSave={save} onCancel={() => setEditing(null)} />
+      )}
+    </>
+  )
+}
+
+function AssignmentForm({ initial, onSave, onCancel }: { initial?: Assignment; onSave: (a: Omit<Assignment, 'id'>) => void; onCancel: () => void }) {
+  const [title, setTitle] = useState(initial?.title ?? '')
+  const [subject, setSubject] = useState(initial?.subject ?? '')
+  const [due, setDue] = useState(initial?.due ?? '')
+  const [status, setStatus] = useState<AsgStatus>(initial?.status ?? 'todo')
+  const [progress, setProgress] = useState(initial?.progress ?? 0)
+  const [memo, setMemo] = useState(initial?.memo ?? '')
+  const [error, setError] = useState('')
+
+  const submit = (e: FormEvent) => {
+    e.preventDefault()
+    if (!title.trim()) { setError('과제 이름을 입력해 주세요.'); return }
+    if (!due) { setError('마감일을 선택해 주세요.'); return }
+    onSave({
+      title: title.trim(),
+      subject: subject.trim(),
+      due,
+      status,
+      progress: status === 'done' ? 100 : progress,
+      memo: memo.trim() || undefined,
+    })
+  }
+
+  return (
+    <div className="fixed inset-0 z-10 flex items-center justify-center bg-ink/30 p-4" role="dialog" aria-modal="true">
+      <form onSubmit={submit} className="max-h-[90vh] w-full max-w-sm overflow-y-auto rounded-[14px] bg-bg p-5 shadow-lg">
+        <h2 className="mb-4 font-bold">{initial ? '과제 수정' : '과제 추가'}</h2>
+        {error && <p role="alert" className="mb-3 rounded-lg bg-danger/10 p-2 text-sm text-danger">{error}</p>}
+        <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">과제 이름</span>
+          <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} className={inputCls} /></label>
+        <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">과목 (선택)</span>
+          <input type="text" value={subject} onChange={(e) => setSubject(e.target.value)} placeholder="예: 프로그래밍 기초" className={inputCls} /></label>
+        <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">마감일</span>
+          <input type="date" value={due} onChange={(e) => setDue(e.target.value)} className={inputCls} /></label>
+        <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">상태</span>
+          <select value={status} onChange={(e) => setStatus(e.target.value as AsgStatus)} className={inputCls}>
+            {(Object.keys(ASG_STATUS) as AsgStatus[]).map((s) => <option key={s} value={s}>{ASG_STATUS[s].label}</option>)}
+          </select></label>
+        <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">진행률 {status === 'done' ? 100 : progress}%</span>
+          <input type="range" min={0} max={100} step={5} value={status === 'done' ? 100 : progress} disabled={status === 'done'}
+            onChange={(e) => setProgress(Number(e.target.value))} className="w-full accent-brand" /></label>
+        <label className="mb-4 block text-sm"><span className="mb-1 block font-medium">메모 (선택)</span>
+          <input type="text" value={memo} onChange={(e) => setMemo(e.target.value)} className={inputCls} /></label>
+        <div className="flex gap-2">
+          <button type="button" onClick={onCancel} className="w-full rounded-lg border border-ink/15 py-2.5 font-semibold">취소</button>
+          <button type="submit" className="w-full rounded-lg bg-brand py-2.5 font-semibold text-white">저장</button>
+        </div>
+      </form>
+    </div>
+  )
+}
+
+/* ================= 알림 (D-day) ================= */
+
+function NotificationsPage() {
+  const now = new Date()
+  const { events, assignments, readIds, markRead } = useData()
+  const items = upcomingNotifs(allNotifEvents(events, assignments), now)
+  const isRead = (id: string) => readIds.includes(id)
+  const unread = items.filter((x) => !isRead(x.e.id)).length
+
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="flex items-center gap-2 text-2xl font-bold">
+          알림
+          {unread > 0 && (
+            <span className="rounded-full bg-danger px-2 py-0.5 text-sm font-semibold tabular-nums text-white">{unread}</span>
+          )}
+        </h1>
+        <button type="button" onClick={() => markRead(items.map((x) => x.e.id))} disabled={unread === 0}
+          className="rounded-lg border border-ink/15 px-3 py-1.5 text-sm hover:border-brand disabled:opacity-40">
+          모두 읽음
+        </button>
+      </div>
+      <p className="mt-1 text-sm opacity-70">이번 달 시험·보강·일정과 끝나지 않은 과제까지 남은 날짜를 알려 드립니다.</p>
+
+      {items.length === 0 ? (
+        <p className="mt-6 rounded-[14px] border border-ink/10 bg-bg p-5 text-sm opacity-80">
+          이번 달에 남은 일정이 없습니다. <Link to="/calendar" className="font-medium text-brand hover:underline">캘린더</Link>에서 시험이나 보강을 추가하면 여기에 알려 드려요.
+        </p>
+      ) : (
+        <ul className="mt-5 max-w-2xl space-y-2">
+          {items.map(({ e, left }) => {
+            const read = isRead(e.id)
+            return (
+              <li key={e.id}
+                className={`flex items-center gap-3 rounded-[14px] border p-4 ${read ? 'border-ink/10 bg-bg opacity-70' : 'border-brand/30 bg-surface'}`}>
+                <span className={`flex h-12 w-16 shrink-0 flex-col items-center justify-center rounded-xl text-sm font-bold tabular-nums
+                  ${left <= 3 ? 'bg-danger text-white' : 'bg-brand/15 text-brand'}`}>
+                  {left === 0 ? 'D-DAY' : `D-${left}`}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="flex items-center gap-2">
+                    {!read && <span aria-label="읽지 않음" className="h-2 w-2 shrink-0 rounded-full bg-danger" />}
+                    <span className={`rounded px-1.5 py-0.5 text-xs ${EVENT_TYPES[e.type].cls}`}>{EVENT_TYPES[e.type].label}</span>
+                    <b className="truncate">{e.title}</b>
+                  </p>
+                  <p className="mt-0.5 text-xs opacity-60 tabular-nums">{e.date}{e.memo ? ` · ${e.memo}` : ''}</p>
+                </div>
+                {!read && (
+                  <button type="button" onClick={() => markRead([e.id])} className="shrink-0 text-sm text-brand hover:underline">읽음</button>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </>
+  )
+}
+
 /* ================= 홈 (오늘 흐름) ================= */
 
-const readJSON = <T,>(key: string, fallback: T): T => {
-  try { return JSON.parse(localStorage.getItem(key) ?? 'null') ?? fallback } catch { return fallback }
-}
-const card = 'rounded-[14px] border border-ink/10 bg-bg p-5'
+const HOME_QUICK = [
+  { to: '/timetable', label: '시간표', desc: '이번 학기 수업' },
+  { to: '/calendar', label: '캘린더', desc: '휴일·시험·보강' },
+  { to: '/campus', label: '캠퍼스', desc: '건물 배치도' },
+  { to: '/settings', label: '설정', desc: '비밀번호 변경' },
+]
 
 function HomePage() {
   const { user } = useAuth()
+  const { timetable, events, assignments } = useData()
   const now = new Date()
-  const [timetable] = useState<TimetableSel>(() => readJSON<TimetableSel>('cf.timetable', { dept: '', grade: '1', semester: '1' }))
-  const [events] = useState<CalEvent[]>(() => readJSON<CalEvent[]>(CAL_KEY, []))
-
-  const todayKey = dateKey(now.getFullYear(), now.getMonth(), now.getDate())
-  const ahead = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 7)
-  const aheadKey = dateKey(ahead.getFullYear(), ahead.getMonth(), ahead.getDate())
+  const today = todayKey(now)
   const weekday = now.getDay() // 0=일 … 6=토, 수업 요일은 1=월 … 5=금
-  const fixedHoliday = FIXED_HOLIDAYS[todayKey.slice(5)]
+  const fixedHoliday = FIXED_HOLIDAYS[today.slice(5)]
 
   const courses = timetable.dept ? COURSES[`${timetable.dept}|${timetable.grade}|${timetable.semester}`] ?? [] : []
   const todayCourses = courses.filter((c) => c.day === weekday).sort((a, b) => a.start - b.start)
-  const todayEvents = events.filter((e) => e.date === todayKey)
+  const todayEvents = events.filter((e) => e.date === today)
   const isHoliday = Boolean(fixedHoliday) || todayEvents.some((e) => e.type === 'holiday')
-  const upcoming = events
-    .filter((e) => e.date > todayKey && e.date <= aheadKey)
-    .sort((a, b) => a.date.localeCompare(b.date))
+  const upcoming = allNotifEvents(events, assignments)
+    .map((e) => ({ e, left: daysUntil(e.date, now) }))
+    .filter((x) => x.left >= 1 && x.left <= 7)
+    .sort((a, b) => a.left - b.left)
     .slice(0, 5)
 
   // 타임라인: 수업 사이의 빈 시간은 공강으로 채운다
@@ -687,12 +1085,6 @@ function HomePage() {
   const total = HOUR_END - HOUR_START
 
   const name = user?.displayName || '학생'
-  const quick = [
-    { to: '/timetable', label: '시간표', desc: '이번 학기 수업' },
-    { to: '/calendar', label: '캘린더', desc: '휴일·시험·보강' },
-    { to: '/campus', label: '캠퍼스', desc: '건물 배치도' },
-    { to: '/settings', label: '설정', desc: '비밀번호 변경' },
-  ]
 
   return (
     <>
@@ -764,7 +1156,7 @@ function HomePage() {
             <p className="mt-3 text-sm opacity-70">다가오는 일정이 없습니다.</p>
           ) : (
             <ul className="mt-3 divide-y divide-ink/10 text-sm">
-              {upcoming.map((e) => (
+              {upcoming.map(({ e }) => (
                 <li key={e.id} className="flex items-center gap-3 py-2">
                   <span className="w-12 shrink-0 tabular-nums opacity-60">{e.date.slice(5).replace('-', '/')}</span>
                   <span className={`rounded px-1.5 py-0.5 text-xs ${EVENT_TYPES[e.type].cls}`}>{EVENT_TYPES[e.type].label}</span>
@@ -777,7 +1169,7 @@ function HomePage() {
       </div>
 
       <section className="mt-5 grid grid-cols-2 gap-3 md:grid-cols-4">
-        {quick.map((q) => (
+        {HOME_QUICK.map((q) => (
           <Link key={q.to} to={q.to} className="rounded-[14px] border border-ink/10 bg-surface p-4 transition hover:border-brand">
             <b className="block">{q.label}</b>
             <span className="mt-1 block text-xs opacity-70">{q.desc}</span>
@@ -788,290 +1180,12 @@ function HomePage() {
   )
 }
 
-/* ================= 알림 (D-day) ================= */
-
-const NOTIF_READ_KEY = 'cf.notif.read'
-/** 기준일로부터 며칠 남았는지 (0 = 오늘) */
-const daysUntil = (key: string, base: Date) => {
-  const [y, m, d] = key.split('-').map(Number)
-  return Math.round((Date.UTC(y, m - 1, d) - Date.UTC(base.getFullYear(), base.getMonth(), base.getDate())) / 864e5)
-}
-
-/** 이번 달 오늘 이후의 시험·보강·일정 (휴일 제외), 남은 날짜 순 */
-const upcomingNotifs = (events: CalEvent[], now: Date) => {
-  const monthPrefix = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-`
-  return events
-    .filter((e) => e.type !== 'holiday' && e.date.startsWith(monthPrefix))
-    .map((e) => ({ e, left: daysUntil(e.date, now) }))
-    .filter((x) => x.left >= 0)
-    .sort((a, b) => a.left - b.left)
-}
-/** 알림 대상: 캘린더 일정 + 아직 끝내지 않은 과제 */
-const allNotifEvents = (): CalEvent[] => [
-  ...readJSON<CalEvent[]>(CAL_KEY, []),
-  ...readJSON<Assignment[]>(ASG_KEY, [])
-    .filter((a) => a.status !== 'done')
-    .map((a) => ({ id: `asg-${a.id}`, date: a.due, type: 'assignment' as const, title: `${a.title}${a.subject ? ` (${a.subject})` : ''}` })),
-]
-/** 읽지 않은 알림 개수. 바뀔 때마다 'cf:notif' 이벤트로 사이드바에 알린다 */
-const unreadNotifCount = () => {
-  const read = readJSON<string[]>(NOTIF_READ_KEY, [])
-  return upcomingNotifs(allNotifEvents(), new Date()).filter((x) => !read.includes(x.e.id)).length
-}
-
-function NotificationsPage() {
-  const now = new Date()
-  const [events] = useState<CalEvent[]>(allNotifEvents)
-  const [readIds, setReadIds] = useState<string[]>(() => readJSON<string[]>(NOTIF_READ_KEY, []))
-  useEffect(() => {
-    localStorage.setItem(NOTIF_READ_KEY, JSON.stringify(readIds))
-    window.dispatchEvent(new Event('cf:notif'))
-  }, [readIds])
-
-  const items = upcomingNotifs(events, now)
-
-  const isRead = (id: string) => readIds.includes(id)
-  const unread = items.filter((x) => !isRead(x.e.id)).length
-  const markRead = (id: string) => setReadIds((ids) => (ids.includes(id) ? ids : [...ids, id]))
-  const markAll = () => setReadIds((ids) => Array.from(new Set([...ids, ...items.map((x) => x.e.id)])))
-
-  return (
-    <>
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="flex items-center gap-2 text-2xl font-bold">
-          알림
-          {unread > 0 && (
-            <span className="rounded-full bg-danger px-2 py-0.5 text-sm font-semibold tabular-nums text-white">{unread}</span>
-          )}
-        </h1>
-        <button type="button" onClick={markAll} disabled={unread === 0}
-          className="rounded-lg border border-ink/15 px-3 py-1.5 text-sm hover:border-brand disabled:opacity-40">
-          모두 읽음
-        </button>
-      </div>
-      <p className="mt-1 text-sm opacity-70">이번 달 시험·보강·일정까지 남은 날짜를 알려 드립니다.</p>
-
-      {items.length === 0 ? (
-        <p className="mt-6 rounded-[14px] border border-ink/10 bg-bg p-5 text-sm opacity-80">
-          이번 달에 남은 일정이 없습니다. <Link to="/calendar" className="font-medium text-brand hover:underline">캘린더</Link>에서 시험이나 보강을 추가하면 여기에 알려 드려요.
-        </p>
-      ) : (
-        <ul className="mt-5 max-w-2xl space-y-2">
-          {items.map(({ e, left }) => {
-            const read = isRead(e.id)
-            return (
-              <li key={e.id}
-                className={`flex items-center gap-3 rounded-[14px] border p-4 ${read ? 'border-ink/10 bg-bg opacity-70' : 'border-brand/30 bg-surface'}`}>
-                <span className={`flex h-12 w-16 shrink-0 flex-col items-center justify-center rounded-xl text-sm font-bold tabular-nums
-                  ${left <= 3 ? 'bg-danger text-white' : 'bg-brand/15 text-brand'}`}>
-                  {left === 0 ? 'D-DAY' : `D-${left}`}
-                </span>
-                <div className="min-w-0 flex-1">
-                  <p className="flex items-center gap-2">
-                    {!read && <span aria-label="읽지 않음" className="h-2 w-2 shrink-0 rounded-full bg-danger" />}
-                    <span className={`rounded px-1.5 py-0.5 text-xs ${EVENT_TYPES[e.type].cls}`}>{EVENT_TYPES[e.type].label}</span>
-                    <b className="truncate">{e.title}</b>
-                  </p>
-                  <p className="mt-0.5 text-xs opacity-60 tabular-nums">{e.date}{e.memo ? ` · ${e.memo}` : ''}</p>
-                </div>
-                {!read && (
-                  <button type="button" onClick={() => markRead(e.id)} className="shrink-0 text-sm text-brand hover:underline">읽음</button>
-                )}
-              </li>
-            )
-          })}
-        </ul>
-      )}
-    </>
-  )
-}
-
-/* ================= 과제 ================= */
-
-type AsgStatus = 'todo' | 'doing' | 'done'
-type Assignment = { id: string; title: string; subject: string; due: string; status: AsgStatus; progress: number; memo?: string }
-const ASG_KEY = 'cf.assignments'
-const ASG_STATUS: Record<AsgStatus, { label: string; cls: string }> = {
-  todo: { label: '할 일', cls: 'bg-surface text-ink' },
-  doing: { label: '진행 중', cls: 'bg-brand/15 text-brand' },
-  done: { label: '완료', cls: 'bg-ok/15 text-ok' },
-}
-
-function AssignmentsPage() {
-  const now = new Date()
-  const todayKey = dateKey(now.getFullYear(), now.getMonth(), now.getDate())
-  const [items, setItems] = useState<Assignment[]>(() => readJSON<Assignment[]>(ASG_KEY, []))
-  useEffect(() => {
-    localStorage.setItem(ASG_KEY, JSON.stringify(items))
-    window.dispatchEvent(new Event('cf:notif'))
-  }, [items])
-  const [filter, setFilter] = useState<'all' | 'late' | AsgStatus>('all')
-  const [editing, setEditing] = useState<Assignment | 'new' | null>(null)
-
-  const isLate = (a: Assignment) => a.status !== 'done' && a.due < todayKey
-  const counts = {
-    all: items.length,
-    late: items.filter(isLate).length,
-    todo: items.filter((a) => a.status === 'todo').length,
-    doing: items.filter((a) => a.status === 'doing').length,
-    done: items.filter((a) => a.status === 'done').length,
-  }
-  const shown = items
-    .filter((a) => (filter === 'all' ? true : filter === 'late' ? isLate(a) : a.status === filter))
-    .sort((a, b) => Number(a.status === 'done') - Number(b.status === 'done') || a.due.localeCompare(b.due))
-
-  const save = (a: Assignment) => {
-    setItems((list) => (list.some((x) => x.id === a.id) ? list.map((x) => (x.id === a.id ? a : x)) : [...list, a]))
-    setEditing(null)
-  }
-  const nextStatus = (a: Assignment) => {
-    const next: AsgStatus = a.status === 'todo' ? 'doing' : a.status === 'doing' ? 'done' : 'todo'
-    setItems((list) => list.map((x) => (x.id !== a.id ? x : {
-      ...x,
-      status: next,
-      progress: next === 'done' ? 100 : next === 'todo' ? 0 : x.progress,
-    })))
-  }
-  const remove = (id: string) => setItems((list) => list.filter((x) => x.id !== id))
-
-  const chips: { key: 'all' | 'late' | AsgStatus; label: string }[] = [
-    { key: 'all', label: `전체 ${counts.all}` },
-    { key: 'late', label: `지연 ${counts.late}` },
-    { key: 'todo', label: `할 일 ${counts.todo}` },
-    { key: 'doing', label: `진행 중 ${counts.doing}` },
-    { key: 'done', label: `완료 ${counts.done}` },
-  ]
-
-  return (
-    <>
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-2xl font-bold">과제</h1>
-        <button type="button" onClick={() => setEditing('new')}
-          className="rounded-lg bg-brand px-3 py-2 text-sm font-semibold text-white">과제 추가</button>
-      </div>
-
-      <div className="mt-4 flex flex-wrap gap-2">
-        {chips.map((c) => (
-          <button key={c.key} type="button" onClick={() => setFilter(c.key)}
-            className={`rounded-full border px-3 py-1 text-sm ${filter === c.key ? 'border-brand bg-brand/10 font-semibold text-brand' : 'border-ink/15'}`}>
-            {c.label}
-          </button>
-        ))}
-      </div>
-
-      {shown.length === 0 ? (
-        <p className="mt-6 rounded-[14px] border border-ink/10 bg-bg p-5 text-sm opacity-80">
-          {items.length === 0 ? '등록된 과제가 없습니다. 과제 추가를 눌러 마감일과 함께 등록해 보세요.' : '이 조건에 맞는 과제가 없습니다.'}
-        </p>
-      ) : (
-        <ul className="mt-5 max-w-3xl space-y-3">
-          {shown.map((a) => {
-            const late = isLate(a)
-            const left = daysUntil(a.due, now)
-            const dday = a.status === 'done' ? '완료' : late ? `D+${Math.abs(left)}` : left === 0 ? 'D-DAY' : `D-${left}`
-            const label = late ? { label: '지연', cls: 'bg-danger/15 text-danger' } : ASG_STATUS[a.status]
-            return (
-              <li key={a.id} className="flex gap-4 rounded-[14px] border border-ink/10 bg-bg p-4">
-                <span className={`flex h-12 w-16 shrink-0 items-center justify-center rounded-xl text-sm font-bold tabular-nums
-                  ${late ? 'bg-danger text-white' : a.status === 'done' ? 'bg-ok/15 text-ok' : 'bg-brand/15 text-brand'}`}>{dday}</span>
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <b className="truncate">{a.title}</b>
-                    <span className={`rounded px-1.5 py-0.5 text-xs ${label.cls}`}>{label.label}</span>
-                  </div>
-                  <p className="mt-0.5 text-xs opacity-60 tabular-nums">{a.subject ? `${a.subject} · ` : ''}마감 {a.due}</p>
-                  <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-surface">
-                    <div className="h-full bg-brand" style={{ width: `${a.progress}%` }} />
-                  </div>
-                  <p className="mt-1 text-xs opacity-60 tabular-nums">진행률 {a.progress}%</p>
-                  <div className="mt-2 flex gap-3 text-sm">
-                    <button type="button" onClick={() => nextStatus(a)} className="text-brand hover:underline">
-                      {a.status === 'todo' ? '진행 시작' : a.status === 'doing' ? '완료 처리' : '다시 할 일로'}
-                    </button>
-                    <button type="button" onClick={() => setEditing(a)} className="hover:underline">수정</button>
-                    <button type="button" onClick={() => remove(a.id)} className="text-danger hover:underline">삭제</button>
-                  </div>
-                </div>
-              </li>
-            )
-          })}
-        </ul>
-      )}
-
-      {editing && (
-        <AssignmentForm key={editing === 'new' ? 'new' : editing.id} initial={editing === 'new' ? undefined : editing}
-          onSave={save} onCancel={() => setEditing(null)} />
-      )}
-    </>
-  )
-}
-
-function AssignmentForm({ initial, onSave, onCancel }: { initial?: Assignment; onSave: (a: Assignment) => void; onCancel: () => void }) {
-  const [title, setTitle] = useState(initial?.title ?? '')
-  const [subject, setSubject] = useState(initial?.subject ?? '')
-  const [due, setDue] = useState(initial?.due ?? '')
-  const [status, setStatus] = useState<AsgStatus>(initial?.status ?? 'todo')
-  const [progress, setProgress] = useState(initial?.progress ?? 0)
-  const [memo, setMemo] = useState(initial?.memo ?? '')
-  const [error, setError] = useState('')
-
-  const submit = (e: FormEvent) => {
-    e.preventDefault()
-    if (!title.trim()) { setError('과제 이름을 입력해 주세요.'); return }
-    if (!due) { setError('마감일을 선택해 주세요.'); return }
-    onSave({
-      id: initial?.id ?? crypto.randomUUID(),
-      title: title.trim(),
-      subject: subject.trim(),
-      due,
-      status,
-      progress: status === 'done' ? 100 : progress,
-      memo: memo.trim() || undefined,
-    })
-  }
-
-  return (
-    <div className="fixed inset-0 z-10 flex items-center justify-center bg-ink/30 p-4" role="dialog" aria-modal="true">
-      <form onSubmit={submit} className="max-h-[90vh] w-full max-w-sm overflow-y-auto rounded-[14px] bg-bg p-5 shadow-lg">
-        <h2 className="mb-4 font-bold">{initial ? '과제 수정' : '과제 추가'}</h2>
-        {error && <p role="alert" className="mb-3 rounded-lg bg-danger/10 p-2 text-sm text-danger">{error}</p>}
-        <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">과제 이름</span>
-          <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} className={inputCls} /></label>
-        <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">과목 (선택)</span>
-          <input type="text" value={subject} onChange={(e) => setSubject(e.target.value)} placeholder="예: 프로그래밍 기초" className={inputCls} /></label>
-        <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">마감일</span>
-          <input type="date" value={due} onChange={(e) => setDue(e.target.value)} className={inputCls} /></label>
-        <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">상태</span>
-          <select value={status} onChange={(e) => setStatus(e.target.value as AsgStatus)} className={inputCls}>
-            {(Object.keys(ASG_STATUS) as AsgStatus[]).map((s) => <option key={s} value={s}>{ASG_STATUS[s].label}</option>)}
-          </select></label>
-        <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">진행률 {status === 'done' ? 100 : progress}%</span>
-          <input type="range" min={0} max={100} step={5} value={status === 'done' ? 100 : progress} disabled={status === 'done'}
-            onChange={(e) => setProgress(Number(e.target.value))} className="w-full accent-brand" /></label>
-        <label className="mb-4 block text-sm"><span className="mb-1 block font-medium">메모 (선택)</span>
-          <input type="text" value={memo} onChange={(e) => setMemo(e.target.value)} className={inputCls} /></label>
-        <div className="flex gap-2">
-          <button type="button" onClick={onCancel} className="w-full rounded-lg border border-ink/15 py-2.5 font-semibold">취소</button>
-          <button type="submit" className="w-full rounded-lg bg-brand py-2.5 font-semibold text-white">저장</button>
-        </div>
-      </form>
-    </div>
-  )
-}
-
 /* ================= 앱 ================= */
 
 function Shell() {
   const { user } = useAuth()
-  const { pathname } = useLocation()
-  const [unread, setUnread] = useState(unreadNotifCount)
-  useEffect(() => {
-    const sync = () => setUnread(unreadNotifCount())
-    sync()
-    window.addEventListener('cf:notif', sync)
-    window.addEventListener('storage', sync)
-    return () => { window.removeEventListener('cf:notif', sync); window.removeEventListener('storage', sync) }
-  }, [pathname])
+  const { ready, events, assignments, readIds } = useData()
+  const unread = upcomingNotifs(allNotifEvents(events, assignments), new Date()).filter((x) => !readIds.includes(x.e.id)).length
   return (
     <div className="min-h-screen md:flex">
       <nav className="flex gap-1 overflow-x-auto bg-surface p-3 md:w-52 md:flex-col">
@@ -1093,8 +1207,8 @@ function Shell() {
       </nav>
       <main className="flex-1 p-6">
         <p className="mb-4 text-sm">{formatDate(new Date())}</p>
-        {auth.mode === 'local' && <p className="mb-4 rounded-lg bg-surface p-3 text-sm">로컬 모드 — Supabase가 연결되지 않아 계정은 이 브라우저에만 저장되고, 메일 발송 등 서버 기능은 꺼져 있습니다.</p>}
-        <Outlet />
+        {auth.mode === 'local' && <p className="mb-4 rounded-lg bg-surface p-3 text-sm">로컬 모드 — Supabase가 연결되지 않아 계정과 데이터는 이 브라우저에만 저장되고, 메일 발송 등 서버 기능은 꺼져 있습니다.</p>}
+        {!ready ? <p className="text-sm opacity-70">데이터를 불러오는 중…</p> : <Outlet />}
       </main>
     </div>
   )
@@ -1109,9 +1223,18 @@ function App() {
       </Route>
       <Route path="/reset-password" element={<ResetPasswordPage />} />
       <Route element={<RequireAuth />}>
-        <Route element={<Shell />}>
+        <Route element={<DataProvider><Shell /></DataProvider>}>
           {menus.map(([path, name, stage]) => (
-            <Route key={path} path={path} element={path === '/' ? <HomePage /> : path === '/settings' ? <SettingsPage /> : path === '/campus' ? <CampusPage /> : path === '/timetable' ? <TimetablePage /> : path === '/calendar' ? <CalendarPage /> : path === '/notifications' ? <NotificationsPage /> : path === '/assignments' ? <AssignmentsPage /> : <><h1 className="text-2xl font-bold">{name}</h1><p className="mt-2">{stage}단계에서 구현합니다.</p></>} />
+            <Route key={path} path={path} element={
+              path === '/' ? <HomePage /> :
+              path === '/settings' ? <SettingsPage /> :
+              path === '/campus' ? <CampusPage /> :
+              path === '/timetable' ? <TimetablePage /> :
+              path === '/calendar' ? <CalendarPage /> :
+              path === '/notifications' ? <NotificationsPage /> :
+              path === '/assignments' ? <AssignmentsPage /> :
+              <><h1 className="text-2xl font-bold">{name}</h1><p className="mt-2">{stage}단계에서 구현합니다.</p></>
+            } />
           ))}
           <Route path="*" element={<p>페이지를 찾을 수 없습니다. 메뉴에서 다시 선택해 주세요.</p>} />
         </Route>
@@ -1119,6 +1242,15 @@ function App() {
     </Routes>
   )
 }
+
 // GitHub Pages처럼 하위 경로(/저장소이름/)에 배포될 때도 주소가 맞도록 빌드 때의 base를 따른다
 const basename = import.meta.env.BASE_URL.replace(/\/$/, '')
-createRoot(document.getElementById('root')!).render(<StrictMode><BrowserRouter basename={basename}><AuthProvider><App /></AuthProvider></BrowserRouter></StrictMode>)
+createRoot(document.getElementById('root')!).render(
+  <StrictMode>
+    <BrowserRouter basename={basename}>
+      <AuthProvider>
+        <App />
+      </AuthProvider>
+    </BrowserRouter>
+  </StrictMode>,
+)
