@@ -2141,6 +2141,407 @@ function SchedulePanel({ sb, project, act, events }: PanelProps & { events: Team
   )
 }
 
+/* ================= 자료 보관함 (업로드 · 폴더 · 검색 · 즐겨찾기 · 휴지통, Supabase 연결 시 사용) ================= */
+
+type FileKind = 'pdf' | 'ppt' | 'word' | 'image' | 'etc'
+type FileRow = {
+  id: string; name: string; path: string; size: number; mime: string; kind: FileKind
+  folderId: string; projectId: string; fav: boolean; important: boolean
+  lastOpened: string; deletedAt: string; createdAt: string
+}
+type FolderRow = { id: string; name: string; kind: 'subject' | 'semester' | 'personal'; term: string }
+type ProjRef = { id: string; name: string }
+type ViewKey = 'all' | 'recent' | 'fav' | 'important' | 'opened' | 'trash'
+type Nav = { type: 'view'; key: ViewKey } | { type: 'folder'; id: string } | { type: 'project'; id: string }
+
+const MAX_UPLOAD = 50 * 1024 * 1024
+const FILE_KIND_LABEL: Record<FileKind, string> = { pdf: 'PDF', ppt: 'PPT', word: 'Word', image: '이미지', etc: '기타' }
+const FILE_KIND_CLS: Record<FileKind, string> = {
+  pdf: 'bg-rose-100 text-rose-700', ppt: 'bg-orange-100 text-orange-800', word: 'bg-sky-100 text-sky-800',
+  image: 'bg-emerald-100 text-emerald-800', etc: 'bg-ink/10 text-ink',
+}
+const VIEWS: { key: ViewKey; label: string }[] = [
+  { key: 'all', label: '전체 자료' }, { key: 'recent', label: '최근 업로드' }, { key: 'fav', label: '즐겨찾기' },
+  { key: 'important', label: '중요 자료' }, { key: 'opened', label: '최근 열어본 파일' }, { key: 'trash', label: '휴지통' },
+]
+const FOLDER_GROUP: Record<FolderRow['kind'], string> = { subject: '과목별 폴더', semester: '학기별 폴더', personal: '개인 자료 폴더' }
+
+/** 확장자로 종류를 나눈다 */
+const kindOf = (name: string): FileKind => {
+  const ext = name.includes('.') ? name.split('.').pop()!.toLowerCase() : ''
+  if (ext === 'pdf') return 'pdf'
+  if (['ppt', 'pptx'].includes(ext)) return 'ppt'
+  if (['doc', 'docx'].includes(ext)) return 'word'
+  if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'].includes(ext)) return 'image'
+  return 'etc'
+}
+const fmtBytes = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)}MB` : n >= 1024 ? `${Math.round(n / 1024)}KB` : `${n}B`)
+const folderLabel = (f: FolderRow) => (f.kind === 'semester' ? `${termLabel(f.term)} · ${f.name}` : f.name)
+const navCls = (on: boolean) => `flex w-full items-center justify-between gap-2 rounded-lg px-3 py-1.5 text-left ${on ? 'bg-brand/10 font-semibold text-brand' : 'hover:bg-surface'}`
+
+async function loadFiles(sb: SupabaseClient) {
+  const [f, fo, pr] = await Promise.all([
+    sb.from('files').select('id, name, storage_path, size_bytes, mime_type, folder_id, project_id, is_favorite, is_important, last_opened_at, deleted_at, created_at')
+      .order('created_at', { ascending: false }).limit(1000),
+    sb.from('folders').select('id, name, kind, term').order('name'),
+    sb.from('projects').select('id, name').order('name'),
+  ])
+  check(f.error); check(fo.error); check(pr.error)
+  return {
+    files: ((f.data ?? []) as Row[]).map((r): FileRow => ({
+      id: r.id, name: r.name, path: r.storage_path, size: Number(r.size_bytes ?? 0), mime: r.mime_type ?? '', kind: kindOf(r.name),
+      folderId: r.folder_id ?? '', projectId: r.project_id ?? '', fav: r.is_favorite, important: r.is_important,
+      lastOpened: r.last_opened_at ?? '', deletedAt: r.deleted_at ?? '', createdAt: r.created_at,
+    })),
+    folders: ((fo.data ?? []) as Row[]).map((r): FolderRow => ({ id: r.id, name: r.name, kind: r.kind, term: r.term ?? '' })),
+    projects: (pr.data ?? []) as ProjRef[],
+  }
+}
+
+function FilesPage() {
+  const { user } = useAuth()
+  if (!supabase) {
+    return (
+      <>
+        <h1 className="text-2xl font-bold">자료 보관함</h1>
+        <p className="mt-4 text-sm opacity-70">자료 보관함은 Supabase에 연결된 상태에서만 사용할 수 있습니다. 파일은 서버 저장소에 올라갑니다.</p>
+      </>
+    )
+  }
+  if (!user) return null
+  return <FilesView sb={supabase} meId={user.id} />
+}
+
+function FilesView({ sb, meId }: { sb: SupabaseClient; meId: string }) {
+  const [data, setData] = useState<{ files: FileRow[]; folders: FolderRow[]; projects: ProjRef[] }>({ files: [], folders: [], projects: [] })
+  const [ready, setReady] = useState(false)
+  const [nav, setNav] = useState<Nav>({ type: 'view', key: 'all' })
+  const [q, setQ] = useState('')
+  const [kind, setKind] = useState<'all' | FileKind>('all')
+  const [target, setTarget] = useState('none')
+  const [busy, setBusy] = useState('')
+  const [preview, setPreview] = useState<{ file: FileRow; url: string } | null>(null)
+  const [fName, setFName] = useState('')
+  const [fKind, setFKind] = useState<FolderRow['kind']>('subject')
+  const [fTerm, setFTerm] = useState('')
+  const [fErr, setFErr] = useState('')
+
+  const refresh = useCallback(async () => {
+    try { setData(await loadFiles(sb)) } catch (e) { alert(`불러오지 못했습니다.\n${(e as Error).message}`) }
+    setReady(true)
+  }, [sb])
+  useEffect(() => { refresh() }, [refresh])
+
+  const act = async (fn: () => Promise<unknown>) => {
+    try { await fn(); await refresh() } catch (e) { alert((e as Error).message) }
+  }
+
+  if (!ready) return <p className="text-sm opacity-70">불러오는 중…</p>
+
+  const { files, folders, projects } = data
+  const live = files.filter((f) => !f.deletedAt)
+  const trashed = files.filter((f) => f.deletedAt)
+  const folderName = (id: string) => folders.find((f) => f.id === id)?.name ?? ''
+  const locationOf = (f: FileRow) => {
+    if (f.projectId) return projects.find((p) => p.id === f.projectId)?.name ?? '팀 프로젝트'
+    return f.folderId ? folderName(f.folderId) || '미분류' : '미분류'
+  }
+
+  // 목록: 선택한 보기(전체·즐겨찾기 등) 또는 폴더·팀 프로젝트 안의 파일, 그다음 검색과 종류 필터
+  let list = nav.type === 'view' && nav.key === 'trash' ? trashed : live
+  if (nav.type === 'folder') list = list.filter((f) => f.folderId === nav.id)
+  if (nav.type === 'project') list = list.filter((f) => f.projectId === nav.id)
+  if (nav.type === 'view') {
+    if (nav.key === 'fav') list = list.filter((f) => f.fav)
+    if (nav.key === 'important') list = list.filter((f) => f.important)
+    if (nav.key === 'opened') list = list.filter((f) => f.lastOpened).sort((a, b) => b.lastOpened.localeCompare(a.lastOpened))
+    if (nav.key === 'recent') list = list.slice(0, 10)
+    if (nav.key === 'trash') list = [...list].sort((a, b) => b.deletedAt.localeCompare(a.deletedAt))
+  }
+  if (q.trim()) { const k = q.trim().toLowerCase(); list = list.filter((f) => f.name.toLowerCase().includes(k)) }
+  if (kind !== 'all') list = list.filter((f) => f.kind === kind)
+
+  const viewCount = (key: ViewKey) => {
+    if (key === 'trash') return trashed.length
+    if (key === 'fav') return live.filter((f) => f.fav).length
+    if (key === 'important') return live.filter((f) => f.important).length
+    if (key === 'opened') return live.filter((f) => f.lastOpened).length
+    return live.length
+  }
+  const scopeTitle = nav.type === 'view' ? VIEWS.find((v) => v.key === nav.key)?.label ?? ''
+    : nav.type === 'folder' ? folders.find((f) => f.id === nav.id)?.name ?? ''
+    : projects.find((p) => p.id === nav.id)?.name ?? ''
+
+  // ① 업로드
+  const upload = async (picked: File[]) => {
+    if (picked.length === 0) return
+    const tooBig = picked.filter((f) => f.size > MAX_UPLOAD)
+    if (tooBig.length) alert(`50MB를 넘는 파일은 올릴 수 없습니다: ${tooBig.map((f) => f.name).join(', ')}`)
+    const ok = picked.filter((f) => f.size <= MAX_UPLOAD)
+    const folderId = target.startsWith('f:') ? target.slice(2) : null
+    const projectId = target.startsWith('p:') ? target.slice(2) : null
+    for (let i = 0; i < ok.length; i++) {
+      const file = ok[i]
+      setBusy(`업로드 중 ${i + 1}/${ok.length}: ${file.name}`)
+      try {
+        // 저장소 경로는 영문·숫자만 쓰고, 원래 이름은 데이터베이스에 따로 기록한다
+        const ext = file.name.includes('.') ? file.name.split('.').pop()!.toLowerCase().replace(/[^a-z0-9]/g, '') : ''
+        const path = `${projectId ? `projects/${projectId}` : `users/${meId}`}/${crypto.randomUUID()}${ext ? `.${ext}` : ''}`
+        check((await sb.storage.from('files').upload(path, file, { contentType: file.type || undefined })).error)
+        check((await sb.from('files').insert({
+          name: file.name, storage_path: path, size_bytes: file.size, mime_type: file.type || null,
+          folder_id: folderId, project_id: projectId,
+        })).error)
+      } catch (e) {
+        alert(`'${file.name}' 업로드에 실패했습니다.\n${(e as Error).message}`)
+      }
+    }
+    setBusy('')
+    refresh()
+  }
+
+  // ② 폴더
+  const addFolder = (e: FormEvent) => {
+    e.preventDefault()
+    if (!fName.trim()) { setFErr('폴더 이름을 입력해 주세요.'); return }
+    if (fKind === 'semester' && !TERM_RE.test(fTerm)) { setFErr('학기는 2026-1 형식으로 입력해 주세요.'); return }
+    setFErr('')
+    act(async () => {
+      check((await sb.from('folders').insert({ name: fName.trim(), kind: fKind, term: fKind === 'semester' ? fTerm : null })).error)
+      setFName(''); setFTerm('')
+    })
+  }
+  const removeFolder = (f: FolderRow) => {
+    if (!confirm(`'${folderLabel(f)}' 폴더를 삭제할까요? 안의 파일은 미분류로 옮겨집니다.`)) return
+    act(async () => {
+      check((await sb.from('folders').delete().eq('id', f.id)).error)
+      if (nav.type === 'folder' && nav.id === f.id) setNav({ type: 'view', key: 'all' })
+    })
+  }
+
+  // ④ 상태 바꾸기 · 열기 · 휴지통
+  const patch = (id: string, p: Record<string, unknown>) => act(async () => { check((await sb.from('files').update(p).eq('id', id)).error) })
+  const signedUrl = async (f: FileRow, download: boolean) => {
+    const r = await sb.storage.from('files').createSignedUrl(f.path, 600, download ? { download: f.name } : undefined)
+    check(r.error)
+    await sb.from('files').update({ last_opened_at: new Date().toISOString() }).eq('id', f.id)
+    return r.data?.signedUrl ?? ''
+  }
+  const openPreview = (f: FileRow) => act(async () => {
+    const url = await signedUrl(f, false)
+    setPreview({ file: f, url })
+  })
+  const download = (f: FileRow) => act(async () => {
+    const url = await signedUrl(f, true)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = f.name
+    a.click()
+  })
+  const purge = (f: FileRow) => {
+    if (!confirm(`'${f.name}'을(를) 영구 삭제할까요? 삭제하면 되돌릴 수 없습니다.`)) return
+    act(async () => {
+      check((await sb.storage.from('files').remove([f.path])).error)
+      check((await sb.from('files').delete().eq('id', f.id)).error)
+    })
+  }
+
+  return (
+    <>
+      <h1 className="text-2xl font-bold">자료 보관함</h1>
+      <p className="mt-1 text-sm opacity-70">강의 자료와 과제 파일을 한곳에 모아 두세요. PDF, PPT, Word, 이미지를 올릴 수 있습니다.</p>
+
+      <section className={`mt-5 ${card}`}>
+        <h2 className="font-bold">① 파일 보관</h2>
+        <div className="mt-3 flex flex-wrap items-end gap-3 text-sm">
+          <label className="min-w-56"><span className="mb-1 block font-medium">저장 위치</span>
+            <select value={target} onChange={(e) => setTarget(e.target.value)} className={inputCls}>
+              <option value="none">개인 자료 (미분류)</option>
+              <optgroup label="폴더">
+                {folders.map((f) => <option key={f.id} value={`f:${f.id}`}>{folderLabel(f)}</option>)}
+              </optgroup>
+              <optgroup label="팀 프로젝트">
+                {projects.map((p) => <option key={p.id} value={`p:${p.id}`}>{p.name}</option>)}
+              </optgroup>
+            </select></label>
+          <label className="cursor-pointer rounded-lg bg-brand px-4 py-2 font-semibold text-white">
+            파일 선택
+            <input type="file" multiple className="hidden" onChange={(e) => {
+              const picked = Array.from(e.target.files ?? [])
+              e.target.value = ''
+              upload(picked)
+            }} />
+          </label>
+          {busy && <span className="text-sm opacity-70">{busy}</span>}
+        </div>
+        <p className="mt-2 text-xs opacity-60">한 파일당 최대 50MB. 여러 파일을 한 번에 고를 수 있습니다.</p>
+      </section>
+
+      <div className="mt-5 grid gap-5 lg:grid-cols-[16rem_1fr]">
+        <aside className="space-y-5 text-sm">
+          <section className={card}>
+            <h2 className="font-bold">④ 중요 자료 관리</h2>
+            <ul className="mt-3 space-y-1">
+              {VIEWS.map((v) => (
+                <li key={v.key}>
+                  <button type="button" onClick={() => setNav({ type: 'view', key: v.key })} className={navCls(nav.type === 'view' && nav.key === v.key)}>
+                    <span>{v.label}</span><span className="tabular-nums opacity-60">{viewCount(v.key)}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
+
+          <section className={card}>
+            <h2 className="font-bold">② 폴더 관리</h2>
+            {(['subject', 'semester', 'personal'] as const).map((k) => (
+              <div key={k} className="mt-3">
+                <h3 className="text-xs font-semibold opacity-70">{FOLDER_GROUP[k]}</h3>
+                <ul className="mt-1 space-y-1">
+                  {folders.filter((f) => f.kind === k).map((f) => (
+                    <li key={f.id} className="flex items-center gap-1">
+                      <button type="button" onClick={() => setNav({ type: 'folder', id: f.id })}
+                        className={`${navCls(nav.type === 'folder' && nav.id === f.id)} min-w-0`}>
+                        <span className="truncate">{folderLabel(f)}</span>
+                        <span className="shrink-0 tabular-nums opacity-60">{live.filter((x) => x.folderId === f.id).length}</span>
+                      </button>
+                      <button type="button" onClick={() => removeFolder(f)} className="shrink-0 text-xs text-danger hover:underline">삭제</button>
+                    </li>
+                  ))}
+                  {folders.filter((f) => f.kind === k).length === 0 && <li className="px-3 text-xs opacity-50">없음</li>}
+                </ul>
+              </div>
+            ))}
+            <div className="mt-3">
+              <h3 className="text-xs font-semibold opacity-70">팀 프로젝트 폴더</h3>
+              <ul className="mt-1 space-y-1">
+                {projects.map((p) => (
+                  <li key={p.id}>
+                    <button type="button" onClick={() => setNav({ type: 'project', id: p.id })} className={navCls(nav.type === 'project' && nav.id === p.id)}>
+                      <span className="truncate">{p.name}</span>
+                      <span className="shrink-0 tabular-nums opacity-60">{live.filter((x) => x.projectId === p.id).length}</span>
+                    </button>
+                  </li>
+                ))}
+                {projects.length === 0 && <li className="px-3 text-xs opacity-50">참여 중인 팀 프로젝트가 없습니다</li>}
+              </ul>
+            </div>
+
+            <form onSubmit={addFolder} noValidate className="mt-4 space-y-2 border-t border-ink/10 pt-3">
+              <p className="text-xs font-semibold opacity-70">새 폴더</p>
+              <select value={fKind} onChange={(e) => setFKind(e.target.value as FolderRow['kind'])} className={inputCls}>
+                <option value="subject">과목별</option>
+                <option value="semester">학기별</option>
+                <option value="personal">개인 자료</option>
+              </select>
+              <input value={fName} onChange={(e) => setFName(e.target.value)}
+                placeholder={fKind === 'subject' ? '예: 프로그래밍 기초' : fKind === 'semester' ? '예: 1학년' : '예: 시험 대비'} className={inputCls} />
+              {fKind === 'semester' && (
+                <input value={fTerm} onChange={(e) => setFTerm(e.target.value)} placeholder="학기 2026-1" className={inputCls} />
+              )}
+              {fErr && <p role="alert" className="text-xs text-danger">{fErr}</p>}
+              <button type="submit" className="w-full rounded-lg border border-ink/15 py-2 font-semibold hover:border-brand">폴더 만들기</button>
+            </form>
+          </section>
+        </aside>
+
+        <div>
+          <section className={card}>
+            <h2 className="font-bold">③ 파일 검색</h2>
+            <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+              <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="파일명으로 검색" className={`${inputCls} max-w-xs`} />
+              {(['all', 'pdf', 'ppt', 'word', 'image', 'etc'] as const).map((k) => (
+                <button key={k} type="button" onClick={() => setKind(k)}
+                  className={`rounded-full border px-3 py-1 ${kind === k ? 'border-brand bg-brand/10 font-semibold text-brand' : 'border-ink/15'}`}>
+                  {k === 'all' ? '전체' : FILE_KIND_LABEL[k]}
+                </button>
+              ))}
+            </div>
+          </section>
+
+          <section className={`mt-5 ${card}`}>
+            <div className="flex items-baseline justify-between">
+              <h2 className="font-bold">{scopeTitle}</h2>
+              <span className="text-sm opacity-60">{list.length}개</span>
+            </div>
+            {list.length === 0 ? (
+              <p className="mt-4 text-sm opacity-70">
+                {live.length + trashed.length === 0 ? '아직 올린 파일이 없습니다. 위의 ① 파일 보관에서 파일을 선택해 올려 보세요.' : '조건에 맞는 파일이 없습니다.'}
+              </p>
+            ) : (
+              <ul className="mt-2 divide-y divide-ink/10 text-sm">
+                {list.map((f) => (
+                  <li key={f.id} className="flex flex-wrap items-center gap-3 py-3">
+                    <span className={`rounded px-1.5 py-0.5 text-xs ${FILE_KIND_CLS[f.kind]}`}>{FILE_KIND_LABEL[f.kind]}</span>
+                    <div className="min-w-0 flex-1">
+                      <p className="flex items-center gap-2">
+                        {f.important && <span className="rounded bg-danger/15 px-1.5 text-xs text-danger">중요</span>}
+                        <button type="button" onClick={() => openPreview(f)} disabled={Boolean(f.deletedAt)}
+                          className="min-w-0 truncate text-left font-medium hover:underline disabled:no-underline">{f.name}</button>
+                      </p>
+                      <p className="mt-0.5 text-xs opacity-60 tabular-nums">
+                        {fmtBytes(f.size)} · {kstDate(f.createdAt)} · {locationOf(f)}
+                        {f.lastOpened && ` · 열어본 ${kstDate(f.lastOpened)}`}
+                        {f.deletedAt && ` · 삭제 ${kstDate(f.deletedAt)}`}
+                      </p>
+                    </div>
+                    {f.deletedAt ? (
+                      <div className="flex gap-3">
+                        <button type="button" onClick={() => patch(f.id, { deleted_at: null })} className="text-brand hover:underline">복구</button>
+                        <button type="button" onClick={() => purge(f)} className="text-danger hover:underline">영구 삭제</button>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-3">
+                        <button type="button" onClick={() => patch(f.id, { is_favorite: !f.fav })}
+                          className={f.fav ? 'text-amber-500' : 'hover:text-amber-500'}>{f.fav ? '★ 즐겨찾기' : '☆ 즐겨찾기'}</button>
+                        <button type="button" onClick={() => patch(f.id, { is_important: !f.important })}
+                          className="hover:underline">{f.important ? '중요 해제' : '중요 표시'}</button>
+                        {!f.projectId && (
+                          <select value={f.folderId} onChange={(e) => patch(f.id, { folder_id: e.target.value || null })}
+                            className="rounded border border-ink/15 bg-bg px-1 py-0.5 text-xs">
+                            <option value="">미분류</option>
+                            {folders.map((x) => <option key={x.id} value={x.id}>{folderLabel(x)}</option>)}
+                          </select>
+                        )}
+                        <button type="button" onClick={() => download(f)} className="text-brand hover:underline">다운로드</button>
+                        <button type="button" onClick={() => patch(f.id, { deleted_at: new Date().toISOString() })} className="text-danger hover:underline">휴지통</button>
+                      </div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </div>
+      </div>
+
+      {preview && (
+        <div className="fixed inset-0 z-20 flex flex-col gap-2 bg-ink/60 p-4" role="dialog" aria-modal="true">
+          <div className="mx-auto flex w-full max-w-4xl items-center justify-between gap-3 rounded-[14px] bg-bg px-4 py-3">
+            <b className="min-w-0 truncate">{preview.file.name}</b>
+            <div className="flex shrink-0 gap-4 text-sm">
+              <button type="button" onClick={() => download(preview.file)} className="text-brand hover:underline">다운로드</button>
+              <button type="button" onClick={() => setPreview(null)} className="hover:underline">닫기</button>
+            </div>
+          </div>
+          <div className="mx-auto flex w-full max-w-4xl flex-1 items-center justify-center overflow-auto rounded-[14px] bg-bg">
+            {preview.file.kind === 'image' ? (
+              <img src={preview.url} alt={preview.file.name} className="max-h-full max-w-full object-contain" />
+            ) : preview.file.kind === 'pdf' ? (
+              <iframe src={preview.url} title={preview.file.name} className="h-[75vh] w-full" />
+            ) : (
+              <div className="p-6 text-center text-sm">
+                <p>{FILE_KIND_LABEL[preview.file.kind]} 파일은 브라우저에서 바로 미리 볼 수 없습니다.</p>
+                <p className="mt-1 opacity-70">다운로드해서 프로그램으로 열어 주세요.</p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </>
+  )
+}
+
 /* ================= 앱 ================= */
 
 function Shell() {
@@ -2192,7 +2593,7 @@ function App() {
               path === '/campus' ? <CampusPage /> :
               path === '/timetable' ? <TimetablePage /> :
               path === '/calendar' ? <CalendarPage /> :
-              path === '/notifications' ? <NotificationsPage /> : path === '/focus' ? <FocusPage /> : path === '/analytics' ? <AnalyticsPage /> : path === '/projects' ? <ProjectsPage /> :
+              path === '/notifications' ? <NotificationsPage /> : path === '/focus' ? <FocusPage /> : path === '/analytics' ? <AnalyticsPage /> : path === '/projects' ? <ProjectsPage /> : path === '/files' ? <FilesPage /> :
               path === '/assignments' ? <AssignmentsPage /> :
               <><h1 className="text-2xl font-bold">{name}</h1><p className="mt-2">{stage}단계에서 구현합니다.</p></>
             } />
