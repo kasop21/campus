@@ -14,7 +14,7 @@ const menus: [path: string, name: string, stage: number][] = [
 
 /* ================= 도메인 타입 ================= */
 
-type EventType = 'holiday' | 'makeup' | 'exam' | 'etc' | 'assignment'
+type EventType = 'holiday' | 'makeup' | 'exam' | 'etc' | 'assignment' | 'meeting' | 'presentation' | 'checkpoint' | 'deadline'
 type CalEvent = { id: string; date: string; type: EventType; title: string; memo?: string }
 type AsgStatus = 'todo' | 'doing' | 'done'
 type Assignment = { id: string; title: string; subject: string; due: string; status: AsgStatus; progress: number; memo?: string; completedAt?: string }
@@ -107,7 +107,7 @@ function supabaseRepo(sb: SupabaseClient): Repo {
     async load(userId) {
       const [p, ev, asg, fo, gr] = await Promise.all([
         sb.from('profiles').select('department, grade, semester').eq('id', userId).maybeSingle(),
-        sb.from('events').select('id, title, memo, kind, day').order('day'),
+        sb.from('events').select('id, title, memo, kind, day').is('project_id', null).order('day'),
         sb.from('assignments').select('id, title, subject_name, due_at, status, progress, memo, completed_at').order('due_at'),
         sb.from('focus_sessions').select('id, started_at, duration_sec, mode').order('started_at', { ascending: false }).limit(500),
         sb.from('grades').select('id, subject_name, term, score').order('term').order('created_at'),
@@ -670,7 +670,13 @@ const EVENT_TYPES: Record<EventType, { label: string; cls: string }> = {
   exam: { label: '시험', cls: 'bg-brand/15 text-brand' },
   etc: { label: '일정', cls: 'bg-surface text-ink' },
   assignment: { label: '과제', cls: 'bg-ink/10 text-ink' },
+  meeting: { label: '회의', cls: 'bg-sky-100 text-sky-800' },
+  presentation: { label: '발표', cls: 'bg-violet-100 text-violet-800' },
+  checkpoint: { label: '중간 점검', cls: 'bg-amber-100 text-amber-800' },
+  deadline: { label: '마감', cls: 'bg-rose-100 text-rose-700' },
 }
+/** 팀 프로젝트에서만 쓰는 일정 종류 (개인 캘린더 입력 목록에서는 숨긴다) */
+const TEAM_KINDS: EventType[] = ['meeting', 'presentation', 'checkpoint', 'deadline']
 /** 날짜가 고정된 법정 공휴일 (음력 명절·대체공휴일은 직접 휴일로 추가) */
 const FIXED_HOLIDAYS: Record<string, string> = {
   '01-01': '신정', '03-01': '삼일절', '05-05': '어린이날', '06-06': '현충일',
@@ -817,7 +823,7 @@ function EventForm({ target, onSave, onCancel }: { target: EditTarget; onSave: (
           <input type="date" value={date} onChange={(e) => setDate(e.target.value)} required className={inputCls} /></label>
         <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">구분</span>
           <select value={type} onChange={(e) => setType(e.target.value as EventType)} className={inputCls}>
-            {(Object.keys(EVENT_TYPES) as EventType[]).filter((t) => t !== 'assignment').map((t) => <option key={t} value={t}>{EVENT_TYPES[t].label}</option>)}
+            {(Object.keys(EVENT_TYPES) as EventType[]).filter((t) => t !== 'assignment' && !TEAM_KINDS.includes(t)).map((t) => <option key={t} value={t}>{EVENT_TYPES[t].label}</option>)}
           </select></label>
         <label className="mb-3 block text-sm"><span className="mb-1 block font-medium">이름</span>
           <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="예: 중간고사, 프로그래밍 보강" className={inputCls} /></label>
@@ -1623,6 +1629,518 @@ function AnalyticsPage() {
   )
 }
 
+/* ================= 팀 프로젝트 (① 관리 · ② 팀원 · ③ 업무 · ④ 팀 일정, Supabase 연결 시 사용) ================= */
+
+type Proj = { id: string; ownerId: string; name: string; description: string; startOn: string; dueOn: string }
+type Mem = { projectId: string; userId: string; role: string; duty: string; name: string }
+type Task = { id: string; projectId: string; title: string; assigneeId: string; status: AsgStatus; dueOn: string }
+type TeamEvent = { id: string; projectId: string; title: string; memo: string; kind: EventType; date: string }
+type TeamData = { projects: Proj[]; members: Mem[]; tasks: Task[]; events: TeamEvent[] }
+type ProjectValues = { name: string; description: string; startOn: string; dueOn: string }
+type PanelProps = { sb: SupabaseClient; project: Proj; meId: string; act: (fn: () => Promise<unknown>) => Promise<void> }
+
+const projectRow = (v: ProjectValues) => ({
+  name: v.name,
+  description: v.description || null,
+  start_on: v.startOn || null,
+  due_at: v.dueOn ? `${v.dueOn}T23:59:00+09:00` : null,
+})
+const NEXT_TASK_LABEL: Record<AsgStatus, string> = { todo: '진행 시작', doing: '완료 처리', done: '다시 할 일로' }
+const nextTask = (s: AsgStatus): AsgStatus => (s === 'todo' ? 'doing' : s === 'doing' ? 'done' : 'todo')
+
+async function loadTeam(sb: SupabaseClient): Promise<TeamData> {
+  const [pr, mb, tk, ev] = await Promise.all([
+    sb.from('projects').select('id, owner_id, name, description, start_on, due_at').order('created_at', { ascending: false }),
+    sb.from('project_members').select('project_id, user_id, role, duty'),
+    sb.from('project_tasks').select('id, project_id, assignee_id, title, status, due_at'),
+    sb.from('events').select('id, project_id, title, memo, kind, day').not('project_id', 'is', null).order('day'),
+  ])
+  check(pr.error); check(mb.error); check(tk.error); check(ev.error)
+  const memRows = (mb.data ?? []) as Row[]
+  const ids = Array.from(new Set(memRows.map((r) => r.user_id as string)))
+  const names = new Map<string, string>()
+  if (ids.length) {
+    const pf = await sb.from('profiles').select('id, display_name').in('id', ids)
+    check(pf.error)
+    for (const p of (pf.data ?? []) as Row[]) names.set(p.id, p.display_name || '이름 없음')
+  }
+  return {
+    projects: ((pr.data ?? []) as Row[]).map((r) => ({
+      id: r.id, ownerId: r.owner_id, name: r.name, description: r.description ?? '',
+      startOn: r.start_on ?? '', dueOn: r.due_at ? kstDate(r.due_at) : '',
+    })),
+    members: memRows.map((r) => ({
+      projectId: r.project_id, userId: r.user_id, role: r.role, duty: r.duty ?? '', name: names.get(r.user_id) ?? '이름 없음',
+    })),
+    tasks: ((tk.data ?? []) as Row[]).map((r) => ({
+      id: r.id, projectId: r.project_id, title: r.title, assigneeId: r.assignee_id ?? '',
+      status: r.status as AsgStatus, dueOn: r.due_at ? kstDate(r.due_at) : '',
+    })),
+    events: ((ev.data ?? []) as Row[]).map((r) => ({
+      id: r.id, projectId: r.project_id, title: r.title, memo: r.memo ?? '', kind: r.kind as EventType, date: r.day,
+    })),
+  }
+}
+
+function ProjectsPage() {
+  const { user } = useAuth()
+  if (!supabase) {
+    return (
+      <>
+        <h1 className="text-2xl font-bold">팀 프로젝트</h1>
+        <p className="mt-4 text-sm opacity-70">팀 프로젝트는 Supabase에 연결된 상태에서만 사용할 수 있습니다. 로컬 모드에서는 팀원을 초대할 수 없습니다.</p>
+      </>
+    )
+  }
+  if (!user) return null
+  return <TeamView sb={supabase} meId={user.id} />
+}
+
+function ProjectFields({ initial, onSave, onCancel }: { initial?: ProjectValues; onSave: (v: ProjectValues) => void; onCancel: () => void }) {
+  const [v, setV] = useState<ProjectValues>(initial ?? { name: '', description: '', startOn: '', dueOn: '' })
+  const [err, setErr] = useState('')
+  const set = <K extends keyof ProjectValues>(k: K, val: string) => setV((s) => ({ ...s, [k]: val }))
+  const submit = (e: FormEvent) => {
+    e.preventDefault()
+    if (!v.name.trim()) { setErr('프로젝트 이름을 입력해 주세요.'); return }
+    if (v.startOn && v.dueOn && v.dueOn < v.startOn) { setErr('마감일은 시작일보다 뒤여야 합니다.'); return }
+    setErr('')
+    onSave({ ...v, name: v.name.trim(), description: v.description.trim() })
+  }
+  return (
+    <form onSubmit={submit} noValidate className={`${card} grid gap-3 text-sm sm:grid-cols-2`}>
+      <h2 className="font-bold sm:col-span-2">{initial ? '프로젝트 수정' : '새 프로젝트'}</h2>
+      {err && <p role="alert" className="rounded-lg bg-danger/10 p-2 text-danger sm:col-span-2">{err}</p>}
+      <label className="sm:col-span-2"><span className="mb-1 block font-medium">프로젝트 이름</span>
+        <input value={v.name} onChange={(e) => set('name', e.target.value)} placeholder="예: 캡스톤 디자인 발표" className={inputCls} /></label>
+      <label className="sm:col-span-2"><span className="mb-1 block font-medium">설명 (선택)</span>
+        <textarea rows={2} value={v.description} onChange={(e) => set('description', e.target.value)} className={inputCls} /></label>
+      <label><span className="mb-1 block font-medium">시작일</span>
+        <input type="date" value={v.startOn} onChange={(e) => set('startOn', e.target.value)} className={inputCls} /></label>
+      <label><span className="mb-1 block font-medium">마감일</span>
+        <input type="date" value={v.dueOn} onChange={(e) => set('dueOn', e.target.value)} className={inputCls} /></label>
+      <div className="flex gap-2 sm:col-span-2">
+        <button type="button" onClick={onCancel} className="w-full rounded-lg border border-ink/15 py-2.5 font-semibold">취소</button>
+        <button type="submit" className="w-full rounded-lg bg-brand py-2.5 font-semibold text-white">저장</button>
+      </div>
+    </form>
+  )
+}
+
+function TeamView({ sb, meId }: { sb: SupabaseClient; meId: string }) {
+  const [data, setData] = useState<TeamData>({ projects: [], members: [], tasks: [], events: [] })
+  const [ready, setReady] = useState(false)
+  const [selId, setSelId] = useState('')
+  const [creating, setCreating] = useState(false)
+
+  const refresh = useCallback(async () => {
+    try { setData(await loadTeam(sb)) } catch (e) { alert(`불러오지 못했습니다.\n${(e as Error).message}`) }
+    setReady(true)
+  }, [sb])
+  useEffect(() => { refresh() }, [refresh])
+
+  /** 쓰기 작업 후 서버 상태를 다시 읽는다 (실패하면 이유를 알려 준다) */
+  const act = async (fn: () => Promise<unknown>) => {
+    try { await fn(); await refresh() } catch (e) { alert((e as Error).message) }
+  }
+
+  if (!ready) return <p className="text-sm opacity-70">불러오는 중…</p>
+
+  const project = data.projects.find((p) => p.id === selId) ?? data.projects[0]
+  const progressOf = (pid: string) => {
+    const ts = data.tasks.filter((t) => t.projectId === pid)
+    return ts.length ? Math.round((ts.filter((t) => t.status === 'done').length / ts.length) * 100) : 0
+  }
+
+  const createProject = (v: ProjectValues) => act(async () => {
+    const r = await sb.from('projects').insert(projectRow(v)).select('id').single()
+    check(r.error)
+    if (r.data) setSelId(r.data.id)
+    setCreating(false)
+  })
+  const saveProject = (v: ProjectValues) => act(async () => {
+    if (!project) return
+    check((await sb.from('projects').update(projectRow(v)).eq('id', project.id)).error)
+  })
+  const removeProject = () => {
+    if (!project || !confirm(`'${project.name}' 프로젝트를 삭제할까요? 업무와 팀 일정도 함께 사라집니다.`)) return
+    act(async () => {
+      check((await sb.from('projects').delete().eq('id', project.id)).error)
+      setSelId('')
+    })
+  }
+
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl font-bold">팀 프로젝트</h1>
+        <button type="button" onClick={() => setCreating((c) => !c)}
+          className="rounded-lg bg-brand px-3 py-2 text-sm font-semibold text-white">{creating ? '닫기' : '새 프로젝트'}</button>
+      </div>
+      {creating && <div className="mt-4 max-w-2xl"><ProjectFields onSave={createProject} onCancel={() => setCreating(false)} /></div>}
+
+      {!project ? (
+        <p className="mt-6 rounded-[14px] border border-ink/10 bg-bg p-5 text-sm opacity-80">
+          아직 프로젝트가 없습니다. '새 프로젝트'를 눌러 팀 프로젝트를 만들어 보세요.
+        </p>
+      ) : (() => {
+        const pTasks = data.tasks.filter((t) => t.projectId === project.id)
+        const pEvents = data.events.filter((e) => e.projectId === project.id)
+        const pMembers = data.members.filter((m) => m.projectId === project.id)
+        const progress = progressOf(project.id)
+        const now = new Date()
+        const alerts = [
+          ...(project.dueOn ? [{ key: 'p', label: `${project.name} 프로젝트 마감`, date: project.dueOn, late: progress < 100 }] : []),
+          ...pTasks.filter((t) => t.status !== 'done' && t.dueOn).map((t) => ({ key: t.id, label: `업무: ${t.title}`, date: t.dueOn, late: true })),
+          ...pEvents.map((e) => ({ key: e.id, label: `${EVENT_TYPES[e.kind].label}: ${e.title}`, date: e.date, late: false })),
+        ]
+          .map((a) => ({ ...a, left: daysUntil(a.date, now) }))
+          .filter((a) => (a.left >= 0 ? a.left <= 7 : a.late))
+          .sort((a, b) => a.left - b.left)
+        const isOwner = project.ownerId === meId
+        const props = { sb, project, meId, act }
+
+        return (
+          <>
+            <ul className="mt-5 flex flex-wrap gap-2">
+              {data.projects.map((p) => (
+                <li key={p.id}>
+                  <button type="button" onClick={() => setSelId(p.id)}
+                    className={`rounded-xl border px-3 py-2 text-left text-sm ${p.id === project.id ? 'border-brand bg-brand/10' : 'border-ink/15'}`}>
+                    <b>{p.name}</b>
+                    <span className="ml-2 tabular-nums opacity-70">{progressOf(p.id)}%</span>
+                    {p.ownerId === meId && <span className="ml-2 text-xs text-brand">내가 팀장</span>}
+                  </button>
+                </li>
+              ))}
+            </ul>
+
+            {alerts.length > 0 && (
+              <section className="mt-5 rounded-[14px] border border-danger/30 bg-danger/5 p-4 text-sm">
+                <h2 className="font-bold">마감일 알림</h2>
+                <ul className="mt-2 space-y-1">
+                  {alerts.map((a) => (
+                    <li key={a.key} className="flex gap-3">
+                      <b className={`w-20 shrink-0 tabular-nums ${a.left < 0 ? 'text-danger' : ''}`}>
+                        {a.left < 0 ? `D+${-a.left} 지연` : a.left === 0 ? 'D-DAY' : `D-${a.left}`}
+                      </b>
+                      <span className="truncate">{a.label}</span>
+                      <span className="ml-auto shrink-0 tabular-nums opacity-60">{a.date}</span>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+
+            <ProjectInfo project={project} progress={progress} isOwner={isOwner} onSave={saveProject} onDelete={removeProject} />
+            <MembersPanel {...props} members={pMembers} tasks={pTasks} />
+            <TasksPanel {...props} members={pMembers} tasks={pTasks} />
+            <SchedulePanel {...props} events={pEvents} />
+          </>
+        )
+      })()}
+    </>
+  )
+}
+
+function ProjectInfo({ project, progress, isOwner, onSave, onDelete }: {
+  project: Proj; progress: number; isOwner: boolean; onSave: (v: ProjectValues) => Promise<void>; onDelete: () => void
+}) {
+  const [editing, setEditing] = useState(false)
+  if (editing) {
+    return (
+      <div className="mt-5">
+        <ProjectFields
+          initial={{ name: project.name, description: project.description, startOn: project.startOn, dueOn: project.dueOn }}
+          onSave={async (v) => { await onSave(v); setEditing(false) }}
+          onCancel={() => setEditing(false)} />
+      </div>
+    )
+  }
+  const left = project.dueOn ? daysUntil(project.dueOn, new Date()) : null
+  return (
+    <section className={`mt-5 ${card}`}>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="font-bold">① 프로젝트 관리</h2>
+          <p className="mt-2 text-lg font-bold">{project.name}</p>
+          {project.description && <p className="mt-1 whitespace-pre-wrap text-sm opacity-80">{project.description}</p>}
+          <p className="mt-2 text-sm tabular-nums opacity-70">
+            {project.startOn || '시작일 미정'} ~ {project.dueOn || '마감일 미정'}
+            {left !== null && (
+              <span className={`ml-2 font-semibold ${left < 0 ? 'text-danger' : 'text-brand'}`}>
+                {left < 0 ? `마감 ${-left}일 지남` : left === 0 ? '오늘 마감' : `D-${left}`}
+              </span>
+            )}
+          </p>
+        </div>
+        {isOwner && (
+          <div className="flex gap-3 text-sm">
+            <button type="button" onClick={() => setEditing(true)} className="hover:underline">수정</button>
+            <button type="button" onClick={onDelete} className="text-danger hover:underline">삭제</button>
+          </div>
+        )}
+      </div>
+      <div className="mt-4">
+        <div className="flex justify-between text-sm"><span>진행률</span><b className="tabular-nums">{progress}%</b></div>
+        <div className="mt-1.5 h-2.5 overflow-hidden rounded-full bg-surface">
+          <div className="h-full bg-brand transition-all" style={{ width: `${progress}%` }} />
+        </div>
+        <p className="mt-1 text-xs opacity-60">완료한 업무의 비율로 자동 계산됩니다.</p>
+      </div>
+    </section>
+  )
+}
+
+function DutyEditor({ value, canEdit, onSave }: { value: string; canEdit: boolean; onSave: (duty: string) => void }) {
+  const [text, setText] = useState(value)
+  if (!canEdit) return <p className="mt-1 text-xs"><span className="opacity-60">역할: </span>{value || '미지정'}</p>
+  return (
+    <form onSubmit={(e) => { e.preventDefault(); onSave(text) }} className="mt-1.5 flex gap-2 text-xs">
+      <span className="self-center opacity-60">역할</span>
+      <input value={text} onChange={(e) => setText(e.target.value)} placeholder="예: 자료 조사" className="min-w-0 flex-1 rounded border border-ink/15 bg-bg px-2 py-1" />
+      <button type="submit" className="rounded border border-ink/15 px-2 py-1 hover:border-brand">저장</button>
+    </form>
+  )
+}
+
+function MembersPanel({ sb, project, meId, act, members, tasks }: PanelProps & { members: Mem[]; tasks: Task[] }) {
+  const isOwner = project.ownerId === meId
+  const [email, setEmail] = useState('')
+  const [msg, setMsg] = useState('')
+  const [err, setErr] = useState('')
+
+  const invite = (e: FormEvent) => {
+    e.preventDefault()
+    if (!email.trim()) { setErr('초대할 이메일을 입력해 주세요.'); return }
+    setErr('')
+    act(async () => {
+      const r = await sb.rpc('invite_team_member', { p_project: project.id, p_email: email.trim() })
+      check(r.error)
+      setMsg(`${r.data} 님을 팀원으로 추가했습니다.`)
+      setEmail('')
+    })
+  }
+  const removeMember = (m: Mem) => {
+    const self = m.userId === meId
+    if (!confirm(self ? '이 프로젝트에서 나갈까요?' : `${m.name} 님을 팀에서 내보낼까요?`)) return
+    act(async () => {
+      check((await sb.from('project_members').delete().eq('project_id', project.id).eq('user_id', m.userId)).error)
+    })
+  }
+  const makeLeader = (m: Mem) => {
+    if (!confirm(`${m.name} 님을 팀장으로 지정할까요? 지정하면 팀장 권한은 ${m.name} 님에게 넘어갑니다.`)) return
+    act(async () => { check((await sb.rpc('set_team_leader', { p_project: project.id, p_user: m.userId })).error) })
+  }
+  const saveDuty = (m: Mem, duty: string) => act(async () => {
+    check((await sb.from('project_members').update({ duty: duty.trim() || null }).eq('project_id', project.id).eq('user_id', m.userId)).error)
+  })
+
+  return (
+    <section className={`mt-5 ${card}`}>
+      <h2 className="font-bold">② 팀원 및 역할 분담</h2>
+
+      {isOwner && (
+        <>
+          <form onSubmit={invite} noValidate className="mt-3 flex flex-wrap items-end gap-2 text-sm">
+            <label className="min-w-48 flex-1"><span className="mb-1 block font-medium">팀원 초대 (이메일)</span>
+              <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="팀원의 가입 이메일" className={inputCls} /></label>
+            <button type="submit" className="rounded-lg bg-brand px-4 py-2 font-semibold text-white">초대</button>
+          </form>
+          {err && <p role="alert" className="mt-2 rounded-lg bg-danger/10 p-2 text-sm text-danger">{err}</p>}
+          {msg && <p role="status" className="mt-2 rounded-lg bg-ok/10 p-2 text-sm text-ok">{msg}</p>}
+          <p className="mt-1 text-xs opacity-60">초대할 사람이 먼저 회원가입을 해 두어야 합니다.</p>
+        </>
+      )}
+
+      <ul className="mt-4 divide-y divide-ink/10 text-sm">
+        {members.map((m) => {
+          const mine = tasks.filter((t) => t.assigneeId === m.userId && t.status !== 'done')
+          const self = m.userId === meId
+          return (
+            <li key={m.userId} className="py-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <b>{m.name}</b>
+                {m.role === 'owner' && <span className="rounded bg-brand/15 px-1.5 py-0.5 text-xs text-brand">팀장</span>}
+                {self && <span className="text-xs opacity-60">(나)</span>}
+                <span className="flex-1" />
+                {isOwner && !self && (
+                  <button type="button" onClick={() => makeLeader(m)} className="text-xs text-brand hover:underline">팀장 지정</button>
+                )}
+                {((isOwner && !self) || (self && !isOwner)) && (
+                  <button type="button" onClick={() => removeMember(m)} className="text-xs text-danger hover:underline">
+                    {self ? '나가기' : '내보내기'}
+                  </button>
+                )}
+              </div>
+              <p className="mt-1 text-xs opacity-80">담당 업무: {mine.length ? mine.map((t) => t.title).join(', ') : '없음'}</p>
+              <DutyEditor key={`${m.userId}-${m.duty}`} value={m.duty} canEdit={isOwner && m.role !== 'owner'} onSave={(d) => saveDuty(m, d)} />
+            </li>
+          )
+        })}
+      </ul>
+      {members.length === 0 && <p className="mt-3 text-sm opacity-70">아직 팀원이 없습니다.</p>}
+    </section>
+  )
+}
+
+function TasksPanel({ sb, project, meId, act, members, tasks }: PanelProps & { members: Mem[]; tasks: Task[] }) {
+  const [title, setTitle] = useState('')
+  const [assignee, setAssignee] = useState(meId)
+  const [due, setDue] = useState('')
+  const [err, setErr] = useState('')
+  const now = new Date()
+
+  const add = (e: FormEvent) => {
+    e.preventDefault()
+    if (!title.trim()) { setErr('업무 내용을 입력해 주세요.'); return }
+    setErr('')
+    act(async () => {
+      check((await sb.from('project_tasks').insert({
+        project_id: project.id,
+        title: title.trim(),
+        assignee_id: assignee || null,
+        status: 'todo',
+        due_at: due ? `${due}T23:59:00+09:00` : null,
+      })).error)
+      setTitle('')
+      setDue('')
+    })
+  }
+  const update = (id: string, patch: Record<string, unknown>) => act(async () => {
+    check((await sb.from('project_tasks').update(patch).eq('id', id)).error)
+  })
+  const remove = (id: string) => act(async () => { check((await sb.from('project_tasks').delete().eq('id', id)).error) })
+
+  return (
+    <section className={`mt-5 ${card}`}>
+      <h2 className="font-bold">③ 업무 진행 상황</h2>
+      <form onSubmit={add} noValidate className="mt-3 flex flex-wrap items-end gap-2 text-sm">
+        <label className="min-w-40 flex-1"><span className="mb-1 block font-medium">업무</span>
+          <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="예: 발표 자료 제작" className={inputCls} /></label>
+        <label><span className="mb-1 block font-medium">담당자</span>
+          <select value={assignee} onChange={(e) => setAssignee(e.target.value)} className={inputCls}>
+            <option value="">미지정</option>
+            {members.map((m) => <option key={m.userId} value={m.userId}>{m.name}</option>)}
+          </select></label>
+        <label><span className="mb-1 block font-medium">마감일</span>
+          <input type="date" value={due} onChange={(e) => setDue(e.target.value)} className={inputCls} /></label>
+        <button type="submit" className="rounded-lg bg-brand px-4 py-2 font-semibold text-white">업무 추가</button>
+      </form>
+      {err && <p role="alert" className="mt-2 rounded-lg bg-danger/10 p-2 text-sm text-danger">{err}</p>}
+
+      <div className="mt-4 grid gap-3 md:grid-cols-3">
+        {(['todo', 'doing', 'done'] as AsgStatus[]).map((g) => {
+          const list = tasks.filter((t) => t.status === g).sort((a, b) => (a.dueOn || '9999').localeCompare(b.dueOn || '9999'))
+          return (
+            <div key={g} className="rounded-xl bg-surface p-3">
+              <h3 className="text-sm font-semibold">{ASG_STATUS[g].label} <span className="opacity-60">{list.length}</span></h3>
+              <ul className="mt-2 space-y-2">
+                {list.map((t) => {
+                  const left = t.dueOn ? daysUntil(t.dueOn, now) : null
+                  return (
+                    <li key={t.id} className="rounded-lg bg-bg p-2.5 text-sm">
+                      <p className="font-medium">{t.title}</p>
+                      <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
+                        <select value={t.assigneeId} onChange={(e) => update(t.id, { assignee_id: e.target.value || null })}
+                          className="rounded border border-ink/15 bg-bg px-1 py-0.5">
+                          <option value="">담당자 없음</option>
+                          {members.map((m) => <option key={m.userId} value={m.userId}>{m.name}</option>)}
+                        </select>
+                        {left !== null && (
+                          <span className={`tabular-nums ${left < 0 && g !== 'done' ? 'font-semibold text-danger' : 'opacity-80'}`}>
+                            {left < 0 ? `D+${-left}` : left === 0 ? 'D-DAY' : `D-${left}`}
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-2 flex gap-3 text-xs">
+                        <button type="button" onClick={() => update(t.id, { status: nextTask(t.status) })} className="text-brand hover:underline">{NEXT_TASK_LABEL[t.status]}</button>
+                        <button type="button" onClick={() => remove(t.id)} className="text-danger hover:underline">삭제</button>
+                      </div>
+                    </li>
+                  )
+                })}
+                {list.length === 0 && <li className="text-xs opacity-60">없음</li>}
+              </ul>
+            </div>
+          )
+        })}
+      </div>
+    </section>
+  )
+}
+
+function SchedulePanel({ sb, project, act, events }: PanelProps & { events: TeamEvent[] }) {
+  const [kind, setKind] = useState<EventType>('meeting')
+  const [title, setTitle] = useState('')
+  const [date, setDate] = useState('')
+  const [memo, setMemo] = useState('')
+  const [err, setErr] = useState('')
+  const today = todayKey(new Date())
+
+  const add = (e: FormEvent) => {
+    e.preventDefault()
+    if (!title.trim()) { setErr('일정 이름을 입력해 주세요.'); return }
+    if (!date) { setErr('날짜를 선택해 주세요.'); return }
+    setErr('')
+    act(async () => {
+      check((await sb.from('events').insert({
+        project_id: project.id,
+        title: title.trim(),
+        memo: memo.trim() || null,
+        kind,
+        day: date,
+        starts_at: dayStart(date),
+        ends_at: dayStart(date),
+      })).error)
+      setTitle('')
+      setMemo('')
+    })
+  }
+  const remove = (id: string) => act(async () => { check((await sb.from('events').delete().eq('id', id)).error) })
+  const sorted = [...events].sort((a, b) => a.date.localeCompare(b.date))
+
+  return (
+    <section className={`mt-5 ${card}`}>
+      <h2 className="font-bold">④ 팀 일정 관리</h2>
+      <form onSubmit={add} noValidate className="mt-3 grid gap-2 text-sm sm:grid-cols-2 md:grid-cols-[10rem_1fr_11rem_auto] md:items-end">
+        <label><span className="mb-1 block font-medium">종류</span>
+          <select value={kind} onChange={(e) => setKind(e.target.value as EventType)} className={inputCls}>
+            {TEAM_KINDS.map((k) => <option key={k} value={k}>{EVENT_TYPES[k].label}</option>)}
+          </select></label>
+        <label><span className="mb-1 block font-medium">일정 이름</span>
+          <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="예: 주간 회의" className={inputCls} /></label>
+        <label><span className="mb-1 block font-medium">날짜</span>
+          <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={inputCls} /></label>
+        <button type="submit" className="rounded-lg bg-brand px-4 py-2 font-semibold text-white">추가</button>
+        <label className="sm:col-span-2 md:col-span-4"><span className="mb-1 block font-medium">메모 (선택)</span>
+          <input value={memo} onChange={(e) => setMemo(e.target.value)} className={inputCls} /></label>
+      </form>
+      {err && <p role="alert" className="mt-2 rounded-lg bg-danger/10 p-2 text-sm text-danger">{err}</p>}
+
+      {sorted.length === 0 ? (
+        <p className="mt-4 text-sm opacity-70">등록된 팀 일정이 없습니다. 회의, 발표, 중간 점검, 마감 날짜를 추가해 보세요.</p>
+      ) : (
+        <ul className="mt-4 divide-y divide-ink/10 text-sm">
+          {sorted.map((e) => {
+            const left = daysUntil(e.date, new Date())
+            const past = e.date < today
+            return (
+              <li key={e.id} className={`flex items-center gap-3 py-2 ${past ? 'opacity-50' : ''}`}>
+                <span className="w-24 shrink-0 tabular-nums opacity-70">{e.date}</span>
+                <span className={`rounded px-1.5 py-0.5 text-xs ${EVENT_TYPES[e.kind].cls}`}>{EVENT_TYPES[e.kind].label}</span>
+                <span className="min-w-0 flex-1 truncate">{e.title}{e.memo ? <span className="opacity-60"> · {e.memo}</span> : null}</span>
+                {!past && <span className="shrink-0 tabular-nums text-brand">{left === 0 ? 'D-DAY' : `D-${left}`}</span>}
+                <button type="button" onClick={() => remove(e.id)} className="shrink-0 text-danger hover:underline">삭제</button>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </section>
+  )
+}
+
 /* ================= 앱 ================= */
 
 function Shell() {
@@ -1674,7 +2192,7 @@ function App() {
               path === '/campus' ? <CampusPage /> :
               path === '/timetable' ? <TimetablePage /> :
               path === '/calendar' ? <CalendarPage /> :
-              path === '/notifications' ? <NotificationsPage /> : path === '/focus' ? <FocusPage /> : path === '/analytics' ? <AnalyticsPage /> :
+              path === '/notifications' ? <NotificationsPage /> : path === '/focus' ? <FocusPage /> : path === '/analytics' ? <AnalyticsPage /> : path === '/projects' ? <ProjectsPage /> :
               path === '/assignments' ? <AssignmentsPage /> :
               <><h1 className="text-2xl font-bold">{name}</h1><p className="mt-2">{stage}단계에서 구현합니다.</p></>
             } />
