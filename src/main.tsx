@@ -1245,8 +1245,22 @@ const weekStartKey = (base: Date) => {
   return new Date(Date.UTC(y, m - 1, d - ((dow + 6) % 7))).toISOString().slice(0, 10)
 }
 
-function FocusPage() {
-  const { focus, addFocus } = useData()
+type FocusApi = {
+  preset: PresetKey; customFocus: number; customRest: number
+  timer: Timer; left: number; full: number; fresh: boolean; msg: string
+  start: () => void; pause: () => void; reset: () => void
+  choose: (p: PresetKey) => void; changeCustom: (kind: 'focus' | 'rest', v: number) => void
+}
+const FocusContext = createContext<FocusApi | null>(null)
+const useFocusTimer = () => {
+  const ctx = useContext(FocusContext)
+  if (!ctx) throw new Error('useFocusTimer는 FocusTimerProvider 안에서만 사용할 수 있습니다.')
+  return ctx
+}
+
+/** 타이머는 집중 페이지가 아니라 앱 전체에서 돈다. 다른 메뉴로 가도 시간이 계속 가고, 끝나면 기록도 저장된다 */
+function FocusTimerProvider({ children }: { children: ReactNode }) {
+  const { addFocus } = useData()
   const [preset, setPreset] = useState<PresetKey>('p25')
   const [customFocus, setCustomFocus] = useState(30)
   const [customRest, setCustomRest] = useState(5)
@@ -1255,7 +1269,7 @@ function FocusPage() {
   const [now, setNow] = useState(() => Date.now())
   const [msg, setMsg] = useState('')
 
-  // 실행 중에만 화면을 0.5초마다 갱신 (끝 시각 기준이라 탭을 바꿔도 시간이 맞다)
+  // 실행 중에만 0.5초마다 현재 시각을 갱신 (끝 시각 기준이라 탭을 바꿔도 시간이 맞다)
   useEffect(() => {
     if (!timer.running) return
     setNow(Date.now())
@@ -1312,6 +1326,14 @@ function FocusPage() {
     else setCustomRest(n)
     setTimer({ phase: 'focus', running: false, endAt: 0, remain: nextFocus * 60, startIso: '' })
   }
+
+  const api: FocusApi = { preset, customFocus, customRest, timer, left, full, fresh, msg, start, pause, reset, choose, changeCustom }
+  return <FocusContext.Provider value={api}>{children}</FocusContext.Provider>
+}
+
+function FocusPage() {
+  const { focus } = useData()
+  const { preset, customFocus, customRest, timer, left, full, fresh, msg, start, pause, reset, choose, changeCustom } = useFocusTimer()
 
   // 기록 집계: 한국 날짜 기준, 주는 월요일부터
   const todayStr = todayKey(new Date())
@@ -2989,7 +3011,7 @@ function App() {
       </Route>
       <Route path="/reset-password" element={<ResetPasswordPage />} />
       <Route element={<RequireAuth />}>
-        <Route element={<DataProvider><Shell /></DataProvider>}>
+        <Route element={<DataProvider><FocusTimerProvider><Shell /></FocusTimerProvider></DataProvider>}>
           {menus.map(([path, name, stage]) => (
             <Route key={path} path={path} element={
               path === '/' ? <HomePage /> :
