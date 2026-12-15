@@ -20,7 +20,8 @@ type AsgStatus = 'todo' | 'doing' | 'done'
 type Assignment = { id: string; title: string; subject: string; due: string; status: AsgStatus; progress: number; memo?: string }
 type TimetableSel = { dept: string; grade: string; semester: string }
 type Course = { name: string; day: number; start: number; end: number; room?: string }
-type Snapshot = { timetable: TimetableSel; events: CalEvent[]; assignments: Assignment[] }
+type FocusSession = { id: string; startedAt: string; durationSec: number; mode: 'pomodoro' | 'free' }
+type Snapshot = { timetable: TimetableSel; events: CalEvent[]; assignments: Assignment[]; focus: FocusSession[] }
 
 /* ================= 로그인 상태 ================= */
 
@@ -65,7 +66,7 @@ function GuestOnly() {
 /* ================= 데이터 계층: Supabase (연결 시) 또는 이 브라우저 (로컬 모드) ================= */
 
 const DEFAULT_TT: TimetableSel = { dept: '', grade: '1', semester: '1' }
-const EMPTY: Snapshot = { timetable: DEFAULT_TT, events: [], assignments: [] }
+const EMPTY: Snapshot = { timetable: DEFAULT_TT, events: [], assignments: [], focus: [] }
 
 type Repo = {
   load(userId: string): Promise<Snapshot>
@@ -76,6 +77,7 @@ type Repo = {
   addAssignment(userId: string, a: Omit<Assignment, 'id'>): Promise<void>
   updateAssignment(a: Assignment): Promise<void>
   removeAssignment(id: string): Promise<void>
+  addFocus(userId: string, f: Omit<FocusSession, 'id'>): Promise<void>
 }
 
 type Row = Record<string, any>
@@ -96,14 +98,16 @@ const asgRow = (a: Omit<Assignment, 'id'>) => ({
 function supabaseRepo(sb: SupabaseClient): Repo {
   return {
     async load(userId) {
-      const [p, ev, asg] = await Promise.all([
+      const [p, ev, asg, fo] = await Promise.all([
         sb.from('profiles').select('department, grade, semester').eq('id', userId).maybeSingle(),
         sb.from('events').select('id, title, memo, kind, day').order('day'),
         sb.from('assignments').select('id, title, subject_name, due_at, status, progress, memo').order('due_at'),
+        sb.from('focus_sessions').select('id, started_at, duration_sec, mode').order('started_at', { ascending: false }).limit(500),
       ])
-      check(p.error); check(ev.error); check(asg.error)
+      check(p.error); check(ev.error); check(asg.error); check(fo.error)
       const prof: Row = p.data ?? {}
       return {
+        focus: ((fo.data ?? []) as Row[]).map((r) => ({ id: r.id, startedAt: r.started_at, durationSec: r.duration_sec, mode: r.mode })),
         timetable: { dept: prof.department ?? '', grade: String(prof.grade ?? 1), semester: String(prof.semester ?? 1) },
         events: ((ev.data ?? []) as Row[]).map((r) => ({ id: r.id, title: r.title, memo: r.memo ?? undefined, type: r.kind as EventType, date: r.day })),
         assignments: ((asg.data ?? []) as Row[]).map((r) => ({
@@ -136,6 +140,9 @@ function supabaseRepo(sb: SupabaseClient): Repo {
     async removeAssignment(id) {
       check((await sb.from('assignments').delete().eq('id', id)).error)
     },
+    async addFocus(_userId, f) {
+      check((await sb.from('focus_sessions').insert({ started_at: f.startedAt, duration_sec: f.durationSec, mode: f.mode })).error)
+    },
   }
 }
 
@@ -151,6 +158,7 @@ const localRepo: Repo = {
       timetable: { ...DEFAULT_TT, ...readJSON<Partial<TimetableSel>>('cf.timetable', {}) },
       events: readJSON<CalEvent[]>('cf.calendar', []),
       assignments: readJSON<Assignment[]>('cf.assignments', []),
+      focus: readJSON<FocusSession[]>('cf.focus', []),
     }
   },
   async saveTimetable(_u, t) { writeJSON('cf.timetable', t) },
@@ -160,6 +168,7 @@ const localRepo: Repo = {
   async addAssignment(_u, a) { writeJSON('cf.assignments', [...readJSON<Assignment[]>('cf.assignments', []), { ...a, id: crypto.randomUUID() }]) },
   async updateAssignment(a) { writeJSON('cf.assignments', readJSON<Assignment[]>('cf.assignments', []).map((x) => (x.id === a.id ? a : x))) },
   async removeAssignment(id) { writeJSON('cf.assignments', readJSON<Assignment[]>('cf.assignments', []).filter((x) => x.id !== id)) },
+  async addFocus(_u, f) { writeJSON('cf.focus', [{ ...f, id: crypto.randomUUID() }, ...readJSON<FocusSession[]>('cf.focus', [])]) },
 }
 
 const repo: Repo = supabase ? supabaseRepo(supabase) : localRepo
@@ -175,6 +184,7 @@ type DataApi = Snapshot & {
   addAssignment: (a: Omit<Assignment, 'id'>) => Promise<void>
   updateAssignment: (a: Assignment) => Promise<void>
   removeAssignment: (id: string) => Promise<void>
+  addFocus: (f: Omit<FocusSession, 'id'>) => Promise<void>
 }
 const DataContext = createContext<DataApi | null>(null)
 const useData = () => {
@@ -224,6 +234,7 @@ function DataProvider({ children }: { children: ReactNode }) {
     addAssignment: (a) => write(() => repo.addAssignment(uid, a)),
     updateAssignment: (a) => write(() => repo.updateAssignment(a)),
     removeAssignment: (id) => write(() => repo.removeAssignment(id)),
+    addFocus: (f) => write(() => repo.addFocus(uid, f)),
   }
   return <DataContext.Provider value={api}>{children}</DataContext.Provider>
 }
@@ -1180,6 +1191,200 @@ function HomePage() {
   )
 }
 
+/* ================= 집중 (타이머 · 기록) ================= */
+
+type Phase = 'focus' | 'break'
+type PresetKey = 'p25' | 'p50' | 'custom'
+type Timer = { phase: Phase; running: boolean; endAt: number; remain: number; startIso: string }
+
+const PRESET_LABEL: Record<PresetKey, string> = { p25: '25분 집중 / 5분 휴식', p50: '50분 집중 / 10분 휴식', custom: '직접 시간 설정' }
+const clampMin = (n: number) => Math.min(240, Math.max(1, Math.round(n) || 1))
+const cfgFor = (p: PresetKey, cf: number, cr: number) =>
+  p === 'custom' ? { focus: clampMin(cf), rest: clampMin(cr), mode: 'free' as const }
+  : p === 'p25' ? { focus: 25, rest: 5, mode: 'pomodoro' as const }
+  : { focus: 50, rest: 10, mode: 'pomodoro' as const }
+const fmtClock = (sec: number) => `${pad(Math.floor(sec / 60))}:${pad(sec % 60)}`
+const fmtHM = (sec: number) => {
+  const h = Math.floor(sec / 3600)
+  const m = Math.floor((sec % 3600) / 60)
+  return h ? `${h}시간 ${m}분` : `${m}분`
+}
+/** 이번 주 월요일 날짜 (한국 날짜 기준, YYYY-MM-DD) */
+const weekStartKey = (base: Date) => {
+  const [y, m, d] = todayKey(base).split('-').map(Number)
+  const dow = new Date(Date.UTC(y, m - 1, d)).getUTCDay()
+  return new Date(Date.UTC(y, m - 1, d - ((dow + 6) % 7))).toISOString().slice(0, 10)
+}
+
+function FocusPage() {
+  const { focus, addFocus } = useData()
+  const [preset, setPreset] = useState<PresetKey>('p25')
+  const [customFocus, setCustomFocus] = useState(30)
+  const [customRest, setCustomRest] = useState(5)
+  const cfg = cfgFor(preset, customFocus, customRest)
+  const [timer, setTimer] = useState<Timer>({ phase: 'focus', running: false, endAt: 0, remain: 25 * 60, startIso: '' })
+  const [now, setNow] = useState(() => Date.now())
+  const [msg, setMsg] = useState('')
+
+  // 실행 중에만 화면을 0.5초마다 갱신 (끝 시각 기준이라 탭을 바꿔도 시간이 맞다)
+  useEffect(() => {
+    if (!timer.running) return
+    setNow(Date.now())
+    const id = setInterval(() => setNow(Date.now()), 500)
+    return () => clearInterval(id)
+  }, [timer.running])
+
+  // 시간이 다 되면: 집중이면 기록하고 휴식으로, 휴식이면 대기 상태로
+  useEffect(() => {
+    if (!timer.running || now < timer.endAt) return
+    if (timer.phase === 'focus') {
+      addFocus({
+        startedAt: timer.startIso || new Date(timer.endAt - cfg.focus * 60000).toISOString(),
+        durationSec: cfg.focus * 60,
+        mode: cfg.mode,
+      })
+      setTimer({ phase: 'break', running: true, endAt: Date.now() + cfg.rest * 60000, remain: cfg.rest * 60, startIso: '' })
+      setMsg('집중 완료! 기록에 저장했어요. 휴식을 시작합니다.')
+    } else {
+      setTimer({ phase: 'focus', running: false, endAt: 0, remain: cfg.focus * 60, startIso: '' })
+      setMsg('휴식 끝! 다음 집중을 시작해 볼까요?')
+    }
+  })
+
+  const left = timer.running ? Math.max(0, Math.ceil((timer.endAt - now) / 1000)) : timer.remain
+  const full = (timer.phase === 'focus' ? cfg.focus : cfg.rest) * 60
+  const fresh = !timer.running && timer.phase === 'focus' && !timer.startIso
+
+  const start = () => {
+    setMsg('')
+    setTimer((s) => (s.running ? s : {
+      ...s,
+      running: true,
+      endAt: Date.now() + s.remain * 1000,
+      startIso: s.phase === 'focus' && !s.startIso ? new Date().toISOString() : s.startIso,
+    }))
+  }
+  const pause = () => setTimer((s) => (s.running
+    ? { ...s, running: false, endAt: 0, remain: Math.max(0, Math.ceil((s.endAt - Date.now()) / 1000)) }
+    : s))
+  const reset = () => {
+    setMsg('초기화했습니다. 중간에 멈춘 집중은 기록되지 않습니다.')
+    setTimer({ phase: 'focus', running: false, endAt: 0, remain: cfg.focus * 60, startIso: '' })
+  }
+  const choose = (p: PresetKey) => {
+    setPreset(p)
+    setMsg('')
+    setTimer({ phase: 'focus', running: false, endAt: 0, remain: cfgFor(p, customFocus, customRest).focus * 60, startIso: '' })
+  }
+  const changeCustom = (kind: 'focus' | 'rest', v: number) => {
+    const n = clampMin(v)
+    const nextFocus = kind === 'focus' ? n : customFocus
+    if (kind === 'focus') setCustomFocus(n)
+    else setCustomRest(n)
+    setTimer({ phase: 'focus', running: false, endAt: 0, remain: nextFocus * 60, startIso: '' })
+  }
+
+  // 기록 집계: 한국 날짜 기준, 주는 월요일부터
+  const todayStr = todayKey(new Date())
+  const wk = weekStartKey(new Date())
+  const sum = (list: FocusSession[]) => list.reduce((a, f) => a + f.durationSec, 0)
+  const todayList = focus.filter((f) => kstDate(f.startedAt) === todayStr)
+  const weekList = focus.filter((f) => {
+    const k = kstDate(f.startedAt)
+    return k >= wk && k <= todayStr
+  })
+  const recent = [...focus].sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, 5)
+
+  return (
+    <>
+      <h1 className="text-2xl font-bold">집중</h1>
+      <div className="mt-5 grid gap-5 lg:grid-cols-2">
+        <section className={card}>
+          <h2 className="font-bold">집중 타이머</h2>
+          <div className="mt-4 flex flex-col gap-2">
+            {(Object.keys(PRESET_LABEL) as PresetKey[]).map((p) => (
+              <button key={p} type="button" onClick={() => choose(p)} disabled={timer.running}
+                className={`rounded-lg border px-3 py-2 text-left text-sm disabled:opacity-50 ${preset === p ? 'border-brand bg-brand/10 font-semibold text-brand' : 'border-ink/15'}`}>
+                {PRESET_LABEL[p]}
+              </button>
+            ))}
+          </div>
+          {preset === 'custom' && (
+            <div className="mt-3 flex gap-3 text-sm">
+              <label className="flex-1">
+                <span className="mb-1 block font-medium">집중 (분)</span>
+                <input type="number" min={1} max={240} value={customFocus} disabled={timer.running}
+                  onChange={(e) => changeCustom('focus', Number(e.target.value))} className={inputCls} />
+              </label>
+              <label className="flex-1">
+                <span className="mb-1 block font-medium">휴식 (분)</span>
+                <input type="number" min={1} max={240} value={customRest} disabled={timer.running}
+                  onChange={(e) => changeCustom('rest', Number(e.target.value))} className={inputCls} />
+              </label>
+            </div>
+          )}
+
+          <div className="mt-6 text-center">
+            <p className="text-sm opacity-70">
+              {timer.phase === 'focus' ? '집중 시간' : '휴식 시간'}{timer.running ? '' : ' · 대기 중'}
+            </p>
+            <p className="mt-1 text-6xl font-bold tabular-nums">{fmtClock(left)}</p>
+            <div className="mx-auto mt-4 h-2 max-w-xs overflow-hidden rounded-full bg-surface">
+              <div className="h-full bg-brand transition-all" style={{ width: `${full ? (left / full) * 100 : 0}%` }} />
+            </div>
+          </div>
+
+          <div className="mt-6 flex justify-center gap-2">
+            {timer.running ? (
+              <button type="button" onClick={pause} className="rounded-lg bg-brand px-5 py-2 font-semibold text-white">일시정지</button>
+            ) : (
+              <button type="button" onClick={start} className="rounded-lg bg-brand px-5 py-2 font-semibold text-white">
+                {fresh ? '시작' : '재개'}
+              </button>
+            )}
+            <button type="button" onClick={reset} className="rounded-lg border border-ink/15 px-5 py-2 font-semibold hover:border-brand">초기화</button>
+          </div>
+          {msg && <p role="status" className="mt-4 rounded-lg bg-ok/10 p-3 text-center text-sm text-ok">{msg}</p>}
+        </section>
+
+        <section className={card}>
+          <h2 className="font-bold">집중 기록</h2>
+          <ul className="mt-4 grid gap-3 sm:grid-cols-3">
+            <li className="rounded-xl bg-surface p-4">
+              <p className="text-xs opacity-70">오늘 집중한 시간</p>
+              <p className="mt-1 text-xl font-bold tabular-nums">{fmtHM(sum(todayList))}</p>
+            </li>
+            <li className="rounded-xl bg-surface p-4">
+              <p className="text-xs opacity-70">이번 주 총 공부 시간</p>
+              <p className="mt-1 text-xl font-bold tabular-nums">{fmtHM(sum(weekList))}</p>
+              <p className="mt-0.5 text-xs opacity-60">월요일부터 오늘까지</p>
+            </li>
+            <li className="rounded-xl bg-surface p-4">
+              <p className="text-xs opacity-70">집중 횟수</p>
+              <p className="mt-1 text-xl font-bold tabular-nums">{todayList.length}회</p>
+              <p className="mt-0.5 text-xs opacity-60">이번 주 {weekList.length}회</p>
+            </li>
+          </ul>
+
+          <h3 className="mt-6 text-sm font-semibold">최근 기록</h3>
+          {recent.length === 0 ? (
+            <p className="mt-2 text-sm opacity-70">아직 기록이 없습니다. 타이머를 한 번 끝내면 여기에 쌓입니다.</p>
+          ) : (
+            <ul className="mt-2 divide-y divide-ink/10 text-sm">
+              {recent.map((f) => (
+                <li key={f.id} className="flex justify-between py-2">
+                  <span className="tabular-nums opacity-70">{kstDate(f.startedAt)}</span>
+                  <span className="tabular-nums">{Math.round(f.durationSec / 60)}분 · {f.mode === 'pomodoro' ? '뽀모도로' : '직접 설정'}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      </div>
+    </>
+  )
+}
+
 /* ================= 앱 ================= */
 
 function Shell() {
@@ -1231,7 +1436,7 @@ function App() {
               path === '/campus' ? <CampusPage /> :
               path === '/timetable' ? <TimetablePage /> :
               path === '/calendar' ? <CalendarPage /> :
-              path === '/notifications' ? <NotificationsPage /> :
+              path === '/notifications' ? <NotificationsPage /> : path === '/focus' ? <FocusPage /> :
               path === '/assignments' ? <AssignmentsPage /> :
               <><h1 className="text-2xl font-bold">{name}</h1><p className="mt-2">{stage}단계에서 구현합니다.</p></>
             } />
