@@ -17,11 +17,12 @@ const menus: [path: string, name: string, stage: number][] = [
 type EventType = 'holiday' | 'makeup' | 'exam' | 'etc' | 'assignment'
 type CalEvent = { id: string; date: string; type: EventType; title: string; memo?: string }
 type AsgStatus = 'todo' | 'doing' | 'done'
-type Assignment = { id: string; title: string; subject: string; due: string; status: AsgStatus; progress: number; memo?: string }
+type Assignment = { id: string; title: string; subject: string; due: string; status: AsgStatus; progress: number; memo?: string; completedAt?: string }
 type TimetableSel = { dept: string; grade: string; semester: string }
 type Course = { name: string; day: number; start: number; end: number; room?: string }
 type FocusSession = { id: string; startedAt: string; durationSec: number; mode: 'pomodoro' | 'free' }
-type Snapshot = { timetable: TimetableSel; events: CalEvent[]; assignments: Assignment[]; focus: FocusSession[] }
+type Grade = { id: string; subject: string; term: string; score: number }
+type Snapshot = { timetable: TimetableSel; events: CalEvent[]; assignments: Assignment[]; focus: FocusSession[]; grades: Grade[] }
 
 /* ================= 로그인 상태 ================= */
 
@@ -66,7 +67,7 @@ function GuestOnly() {
 /* ================= 데이터 계층: Supabase (연결 시) 또는 이 브라우저 (로컬 모드) ================= */
 
 const DEFAULT_TT: TimetableSel = { dept: '', grade: '1', semester: '1' }
-const EMPTY: Snapshot = { timetable: DEFAULT_TT, events: [], assignments: [], focus: [] }
+const EMPTY: Snapshot = { timetable: DEFAULT_TT, events: [], assignments: [], focus: [], grades: [] }
 
 type Repo = {
   load(userId: string): Promise<Snapshot>
@@ -78,6 +79,8 @@ type Repo = {
   updateAssignment(a: Assignment): Promise<void>
   removeAssignment(id: string): Promise<void>
   addFocus(userId: string, f: Omit<FocusSession, 'id'>): Promise<void>
+  addGrade(userId: string, g: Omit<Grade, 'id'>): Promise<void>
+  removeGrade(id: string): Promise<void>
 }
 
 type Row = Record<string, any>
@@ -86,6 +89,9 @@ const check = (error: { message: string } | null) => { if (error) throw new Erro
 const kstDate = (iso: string) => todayKey(new Date(iso))
 const dayStart = (day: string) => `${day}T00:00:00+09:00`
 /** 과제 마감은 그날 23:59(한국 시간)로 저장한다 */
+/** 완료로 바꾼 시각을 기록한다 (이미 완료였다면 처음 기록한 시각을 유지) */
+const doneAt = (a: { status: AsgStatus; completedAt?: string }) =>
+  a.status === 'done' ? (a.completedAt ?? new Date().toISOString()) : null
 const asgRow = (a: Omit<Assignment, 'id'>) => ({
   title: a.title,
   subject_name: a.subject,
@@ -93,26 +99,30 @@ const asgRow = (a: Omit<Assignment, 'id'>) => ({
   status: a.status,
   progress: a.status === 'done' ? 100 : a.progress,
   memo: a.memo ?? null,
+  completed_at: doneAt(a),
 })
 
 function supabaseRepo(sb: SupabaseClient): Repo {
   return {
     async load(userId) {
-      const [p, ev, asg, fo] = await Promise.all([
+      const [p, ev, asg, fo, gr] = await Promise.all([
         sb.from('profiles').select('department, grade, semester').eq('id', userId).maybeSingle(),
         sb.from('events').select('id, title, memo, kind, day').order('day'),
-        sb.from('assignments').select('id, title, subject_name, due_at, status, progress, memo').order('due_at'),
+        sb.from('assignments').select('id, title, subject_name, due_at, status, progress, memo, completed_at').order('due_at'),
         sb.from('focus_sessions').select('id, started_at, duration_sec, mode').order('started_at', { ascending: false }).limit(500),
+        sb.from('grades').select('id, subject_name, term, score').order('term').order('created_at'),
       ])
-      check(p.error); check(ev.error); check(asg.error); check(fo.error)
+      check(p.error); check(ev.error); check(asg.error); check(fo.error); check(gr.error)
       const prof: Row = p.data ?? {}
       return {
         focus: ((fo.data ?? []) as Row[]).map((r) => ({ id: r.id, startedAt: r.started_at, durationSec: r.duration_sec, mode: r.mode })),
+        grades: ((gr.data ?? []) as Row[]).map((r) => ({ id: r.id, subject: r.subject_name, term: r.term, score: Number(r.score) })),
         timetable: { dept: prof.department ?? '', grade: String(prof.grade ?? 1), semester: String(prof.semester ?? 1) },
         events: ((ev.data ?? []) as Row[]).map((r) => ({ id: r.id, title: r.title, memo: r.memo ?? undefined, type: r.kind as EventType, date: r.day })),
         assignments: ((asg.data ?? []) as Row[]).map((r) => ({
           id: r.id, title: r.title, subject: r.subject_name ?? '', due: kstDate(r.due_at),
           status: r.status as AsgStatus, progress: r.progress, memo: r.memo ?? undefined,
+          completedAt: r.completed_at ?? undefined,
         })),
       }
     },
@@ -143,6 +153,12 @@ function supabaseRepo(sb: SupabaseClient): Repo {
     async addFocus(_userId, f) {
       check((await sb.from('focus_sessions').insert({ started_at: f.startedAt, duration_sec: f.durationSec, mode: f.mode })).error)
     },
+    async addGrade(_userId, g) {
+      check((await sb.from('grades').insert({ subject_name: g.subject, term: g.term, score: g.score })).error)
+    },
+    async removeGrade(id) {
+      check((await sb.from('grades').delete().eq('id', id)).error)
+    },
   }
 }
 
@@ -159,16 +175,19 @@ const localRepo: Repo = {
       events: readJSON<CalEvent[]>('cf.calendar', []),
       assignments: readJSON<Assignment[]>('cf.assignments', []),
       focus: readJSON<FocusSession[]>('cf.focus', []),
+      grades: readJSON<Grade[]>('cf.grades', []),
     }
   },
   async saveTimetable(_u, t) { writeJSON('cf.timetable', t) },
   async addEvent(_u, e) { writeJSON('cf.calendar', [...readJSON<CalEvent[]>('cf.calendar', []), { ...e, id: crypto.randomUUID() }]) },
   async updateEvent(e) { writeJSON('cf.calendar', readJSON<CalEvent[]>('cf.calendar', []).map((x) => (x.id === e.id ? e : x))) },
   async removeEvent(id) { writeJSON('cf.calendar', readJSON<CalEvent[]>('cf.calendar', []).filter((x) => x.id !== id)) },
-  async addAssignment(_u, a) { writeJSON('cf.assignments', [...readJSON<Assignment[]>('cf.assignments', []), { ...a, id: crypto.randomUUID() }]) },
-  async updateAssignment(a) { writeJSON('cf.assignments', readJSON<Assignment[]>('cf.assignments', []).map((x) => (x.id === a.id ? a : x))) },
+  async addAssignment(_u, a) { writeJSON('cf.assignments', [...readJSON<Assignment[]>('cf.assignments', []), { ...a, id: crypto.randomUUID(), completedAt: doneAt(a) ?? undefined }]) },
+  async updateAssignment(a) { writeJSON('cf.assignments', readJSON<Assignment[]>('cf.assignments', []).map((x) => (x.id === a.id ? { ...a, completedAt: doneAt(a) ?? undefined } : x))) },
   async removeAssignment(id) { writeJSON('cf.assignments', readJSON<Assignment[]>('cf.assignments', []).filter((x) => x.id !== id)) },
   async addFocus(_u, f) { writeJSON('cf.focus', [{ ...f, id: crypto.randomUUID() }, ...readJSON<FocusSession[]>('cf.focus', [])]) },
+  async addGrade(_u, g) { writeJSON('cf.grades', [...readJSON<Grade[]>('cf.grades', []), { ...g, id: crypto.randomUUID() }]) },
+  async removeGrade(id) { writeJSON('cf.grades', readJSON<Grade[]>('cf.grades', []).filter((x) => x.id !== id)) },
 }
 
 const repo: Repo = supabase ? supabaseRepo(supabase) : localRepo
@@ -185,6 +204,8 @@ type DataApi = Snapshot & {
   updateAssignment: (a: Assignment) => Promise<void>
   removeAssignment: (id: string) => Promise<void>
   addFocus: (f: Omit<FocusSession, 'id'>) => Promise<void>
+  addGrade: (g: Omit<Grade, 'id'>) => Promise<void>
+  removeGrade: (id: string) => Promise<void>
 }
 const DataContext = createContext<DataApi | null>(null)
 const useData = () => {
@@ -235,6 +256,8 @@ function DataProvider({ children }: { children: ReactNode }) {
     updateAssignment: (a) => write(() => repo.updateAssignment(a)),
     removeAssignment: (id) => write(() => repo.removeAssignment(id)),
     addFocus: (f) => write(() => repo.addFocus(uid, f)),
+    addGrade: (g) => write(() => repo.addGrade(uid, g)),
+    removeGrade: (id) => write(() => repo.removeGrade(id)),
   }
   return <DataContext.Provider value={api}>{children}</DataContext.Provider>
 }
@@ -1385,6 +1408,221 @@ function FocusPage() {
   )
 }
 
+/* ================= 학업 분석 (① 성적 · ② 공부 시간 · ③ 과제 달성률) ================= */
+
+const TERM_RE = /^\d{4}-[12]$/
+const avg = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null)
+const termLabel = (t: string) => { const [y, s] = t.split('-'); return `${y}년 ${s}학기` }
+const shiftKey = (key: string, n: number) => {
+  const [y, m, d] = key.split('-').map(Number)
+  return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10)
+}
+
+function Kpi({ label, value, sub }: { label: string; value: string; sub?: string }) {
+  return (
+    <li className="rounded-[14px] border border-ink/10 bg-bg p-4">
+      <p className="text-xs opacity-70">{label}</p>
+      <p className="mt-1 text-xl font-bold tabular-nums">{value}</p>
+      {sub && <p className="mt-0.5 text-xs opacity-60">{sub}</p>}
+    </li>
+  )
+}
+
+function AnalyticsPage() {
+  const { grades, focus, assignments, addGrade, removeGrade } = useData()
+  const [subject, setSubject] = useState('')
+  const [term, setTerm] = useState('')
+  const [score, setScore] = useState('')
+  const [err, setErr] = useState('')
+  const today = todayKey(new Date())
+
+  // ① 성적
+  const terms = Array.from(new Set(grades.map((g) => g.term))).sort()
+  const termAvg = terms.map((t) => ({ term: t, avg: avg(grades.filter((g) => g.term === t).map((g) => g.score)) ?? 0 }))
+  const latest = termAvg[termAvg.length - 1]
+  const subjectRows = Array.from(new Set(grades.map((g) => g.subject))).map((name) => {
+    const list = grades.filter((g) => g.subject === name)
+    return { name, avg: avg(list.map((g) => g.score)) ?? 0, count: list.length }
+  })
+  const W = 320
+  const H = 120
+  const pts = termAvg.map((t, i) => ({
+    ...t,
+    x: termAvg.length > 1 ? (i / (termAvg.length - 1)) * (W - 40) + 20 : W / 2,
+    y: H - (t.avg / 100) * (H - 20) - 10,
+  }))
+
+  const addG = (e: FormEvent) => {
+    e.preventDefault()
+    if (!subject.trim()) { setErr('과목 이름을 입력해 주세요.'); return }
+    if (!TERM_RE.test(term)) { setErr('학기는 2026-1 형식으로 입력해 주세요. (끝 숫자: 1학기 1, 2학기 2)'); return }
+    const s = Number(score)
+    if (score === '' || Number.isNaN(s) || s < 0 || s > 100) { setErr('점수는 0~100 사이로 입력해 주세요.'); return }
+    setErr('')
+    addGrade({ subject: subject.trim(), term, score: s })
+    setSubject('')
+    setScore('')
+  }
+
+  // ② 주간 공부 시간 (최근 7일, 한국 날짜 기준, 집중 기록에서 집계)
+  const week = Array.from({ length: 7 }, (_, i) => shiftKey(today, i - 6))
+  const dayRows = week.map((k) => ({
+    key: k,
+    sec: focus.filter((f) => kstDate(f.startedAt) === k).reduce((a, f) => a + f.durationSec, 0),
+  }))
+  const weekSec = dayRows.reduce((a, d) => a + d.sec, 0)
+  const maxSec = Math.max(3600, ...dayRows.map((d) => d.sec))
+
+  // ③ 과제 달성률
+  const total = assignments.length
+  const doneList = assignments.filter((a) => a.status === 'done')
+  const recorded = doneList.filter((a): a is Assignment & { completedAt: string } => Boolean(a.completedAt))
+  const onTime = recorded.filter((a) => kstDate(a.completedAt) <= a.due)
+  const undone = assignments.filter((a) => a.status !== 'done').sort((a, b) => a.due.localeCompare(b.due))
+  const late = undone.filter((a) => a.due < today)
+  const doneRate = total ? Math.round((doneList.length / total) * 100) : null
+  const onTimeRate = recorded.length ? Math.round((onTime.length / recorded.length) * 100) : null
+
+  const sortedGrades = [...grades].sort((a, b) => b.term.localeCompare(a.term) || a.subject.localeCompare(b.subject))
+
+  return (
+    <>
+      <h1 className="text-2xl font-bold">학업 분석</h1>
+      <p className="mt-1 text-sm opacity-70">성적, 공부 시간, 과제 달성률을 한눈에 확인하세요.</p>
+
+      <ul className="mt-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <Kpi label="최근 학기 평균" value={latest ? `${latest.avg.toFixed(1)}점` : '-'} sub={latest ? termLabel(latest.term) : '성적을 입력해 주세요'} />
+        <Kpi label="과제 완료율" value={doneRate === null ? '-' : `${doneRate}%`} sub={`전체 ${total}개 중 ${doneList.length}개 완료`} />
+        <Kpi label="이번 주 공부 시간" value={fmtHM(weekSec)} sub="최근 7일" />
+        <Kpi label="제출 기한 준수율" value={onTimeRate === null ? '-' : `${onTimeRate}%`} sub={`완료 기록 ${recorded.length}건 기준`} />
+      </ul>
+
+      <section className={`mt-5 ${card}`}>
+        <h2 className="font-bold">① 성적 분석</h2>
+        <form onSubmit={addG} noValidate className="mt-3 flex flex-wrap items-end gap-2 text-sm">
+          <label className="flex-1 min-w-32"><span className="mb-1 block font-medium">과목</span>
+            <input value={subject} onChange={(e) => setSubject(e.target.value)} placeholder="예: 프로그래밍 기초" className={inputCls} /></label>
+          <label className="w-28"><span className="mb-1 block font-medium">학기</span>
+            <input value={term} onChange={(e) => setTerm(e.target.value)} placeholder="2026-1" className={inputCls} /></label>
+          <label className="w-24"><span className="mb-1 block font-medium">점수</span>
+            <input type="number" min={0} max={100} value={score} onChange={(e) => setScore(e.target.value)} className={inputCls} /></label>
+          <button type="submit" className="rounded-lg bg-brand px-4 py-2 font-semibold text-white">성적 추가</button>
+        </form>
+        {err && <p role="alert" className="mt-3 rounded-lg bg-danger/10 p-2 text-sm text-danger">{err}</p>}
+
+        {grades.length === 0 ? (
+          <p className="mt-4 text-sm opacity-70">아직 입력한 성적이 없습니다. 과목·학기·점수를 입력하면 평균과 변화 그래프가 나타납니다.</p>
+        ) : (
+          <div className="mt-5 grid gap-5 md:grid-cols-2">
+            <div>
+              <h3 className="text-sm font-semibold">학기별 비교 (평균)</h3>
+              <div className="mt-3 flex gap-4 px-2">
+                {termAvg.map((t) => (
+                  <div key={t.term} className="flex flex-1 flex-col items-center gap-1">
+                    <span className="text-xs font-semibold tabular-nums">{t.avg.toFixed(1)}</span>
+                    <div className="flex h-28 w-full items-end">
+                      <div className="w-full max-w-16 mx-auto rounded-t-md bg-brand" style={{ height: `${t.avg}%` }} />
+                    </div>
+                    <span className="text-xs opacity-70">{termLabel(t.term)}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+            <div>
+              <h3 className="text-sm font-semibold">성적 변화</h3>
+              {pts.length < 2 ? (
+                <p className="mt-3 text-sm opacity-70">학기가 2개 이상 쌓이면 변화 그래프가 보입니다.</p>
+              ) : (
+                <svg viewBox={`0 0 ${W} ${H}`} className="mt-3 w-full text-brand" role="img" aria-label="학기별 평균 점수 변화">
+                  <polyline fill="none" stroke="currentColor" strokeWidth="2" points={pts.map((p) => `${p.x},${p.y}`).join(' ')} />
+                  {pts.map((p) => (
+                    <g key={p.term}>
+                      <circle cx={p.x} cy={p.y} r="4" fill="currentColor" />
+                      <text x={p.x} y={p.y - 8} textAnchor="middle" fontSize="11" fill="currentColor">{p.avg.toFixed(1)}</text>
+                    </g>
+                  ))}
+                </svg>
+              )}
+            </div>
+          </div>
+        )}
+
+        {grades.length > 0 && (
+          <div className="mt-5 grid gap-5 md:grid-cols-2">
+            <div>
+              <h3 className="text-sm font-semibold">과목별 평균</h3>
+              <ul className="mt-2 divide-y divide-ink/10 text-sm">
+                {subjectRows.map((s) => (
+                  <li key={s.name} className="flex justify-between py-2">
+                    <span>{s.name} <span className="opacity-60">({s.count}회)</span></span>
+                    <b className="tabular-nums">{s.avg.toFixed(1)}점</b>
+                  </li>
+                ))}
+              </ul>
+            </div>
+            <div>
+              <h3 className="text-sm font-semibold">입력한 성적</h3>
+              <ul className="mt-2 divide-y divide-ink/10 text-sm">
+                {sortedGrades.map((g) => (
+                  <li key={g.id} className="flex items-center gap-2 py-2">
+                    <span className="w-20 shrink-0 tabular-nums opacity-70">{g.term}</span>
+                    <span className="flex-1 truncate">{g.subject}</span>
+                    <span className="tabular-nums font-semibold">{g.score}점</span>
+                    <button type="button" onClick={() => removeGrade(g.id)} className="text-danger hover:underline">삭제</button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
+      </section>
+
+      <section className={`mt-5 ${card}`}>
+        <h2 className="font-bold">② 주간 공부 시간</h2>
+        <div className="mt-4 flex gap-2 px-1">
+          {dayRows.map((d) => (
+            <div key={d.key} className="flex flex-1 flex-col items-center gap-1">
+              <span className="h-4 text-[11px] tabular-nums opacity-70">{d.sec ? fmtHM(d.sec) : ''}</span>
+              <div className="flex h-28 w-full items-end">
+                <div className="w-full rounded-t-md bg-brand/70" style={{ height: `${(d.sec / maxSec) * 100}%` }} />
+              </div>
+              <span className="text-xs opacity-70">{WEEK[new Date(d.key + 'T00:00:00Z').getUTCDay()]}</span>
+            </div>
+          ))}
+        </div>
+        <p className="mt-3 text-xs opacity-60">집중 메뉴의 타이머 기록으로 계산합니다.</p>
+      </section>
+
+      <section className={`mt-5 ${card}`}>
+        <h2 className="font-bold">③ 과제 달성률</h2>
+        <ul className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <Kpi label="전체 과제" value={`${total}개`} />
+          <Kpi label="완료한 과제" value={`${doneList.length}개`} />
+          <Kpi label="미완료 과제" value={`${undone.length}개`} sub={late.length ? `지연 ${late.length}개` : '지연 없음'} />
+          <Kpi label="제출 기한 준수율" value={onTimeRate === null ? '-' : `${onTimeRate}%`} sub={`기한 내 ${onTime.length} / 완료 기록 ${recorded.length}건`} />
+        </ul>
+        {doneList.length > recorded.length && (
+          <p className="mt-2 text-xs opacity-60">완료 시각이 기록되지 않은 {doneList.length - recorded.length}개 과제는 준수율 계산에서 제외했습니다.</p>
+        )}
+        <h3 className="mt-5 text-sm font-semibold">미완료 과제</h3>
+        {undone.length === 0 ? (
+          <p className="mt-2 text-sm opacity-70">미완료 과제가 없습니다.</p>
+        ) : (
+          <ul className="mt-2 divide-y divide-ink/10 text-sm">
+            {undone.slice(0, 5).map((a) => (
+              <li key={a.id} className="flex items-center gap-2 py-2">
+                {a.due < today && <span className="rounded bg-danger/15 px-1.5 py-0.5 text-xs text-danger">지연</span>}
+                <span className="flex-1 truncate">{a.title}{a.subject ? <span className="opacity-60"> · {a.subject}</span> : null}</span>
+                <span className="tabular-nums opacity-70">마감 {a.due}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </>
+  )
+}
+
 /* ================= 앱 ================= */
 
 function Shell() {
@@ -1436,7 +1674,7 @@ function App() {
               path === '/campus' ? <CampusPage /> :
               path === '/timetable' ? <TimetablePage /> :
               path === '/calendar' ? <CalendarPage /> :
-              path === '/notifications' ? <NotificationsPage /> : path === '/focus' ? <FocusPage /> :
+              path === '/notifications' ? <NotificationsPage /> : path === '/focus' ? <FocusPage /> : path === '/analytics' ? <AnalyticsPage /> :
               path === '/assignments' ? <AssignmentsPage /> :
               <><h1 className="text-2xl font-bold">{name}</h1><p className="mt-2">{stage}단계에서 구현합니다.</p></>
             } />
